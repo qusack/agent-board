@@ -1,0 +1,17 @@
+# Environment & local overrides
+.env
+
+# Runtime state & local data
+.runtime/
+data/
+
+# Dependencies & build artifacts
+node_modules/
+backend/dist/
+frontend/dist/
+coverage/
+
+# Logs & OS files
+*.log
+*.pid
+.DS_Store

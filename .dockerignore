@@ -1,0 +1,17 @@
+.git
+.env
+.runtime
+data
+**/node_modules
+backend/dist
+frontend/dist
+coverage
+*.log
+*.pid
+.DS_Store
+docs
+bin
+scripts
+compose.yaml
+justfile
+README.md

@@ -1,0 +1,79 @@
+name: agent-board
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    container_name: agent-board-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-agent_board}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agent_board_local_27413}
+      POSTGRES_DB: ${POSTGRES_DB:-agent_board}
+    ports:
+      - "${BOARD_HOST:-127.0.0.1}:${BOARD_DB_PORT:-27413}:5432"
+    volumes:
+      - agent_board_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agent_board} -d ${POSTGRES_DB:-agent_board}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    image: agent-board-backend:local
+    container_name: agent-board-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${BOARD_HOST:-127.0.0.1}:${BOARD_API_PORT:-27412}:27412"
+    environment:
+      NODE_ENV: production
+      BOARD_HOST: 0.0.0.0
+      BOARD_API_PORT: "27412"
+      BOARD_UI_PORT: "${BOARD_UI_PORT:-27411}"
+      BOARD_DB_PORT: "${BOARD_DB_PORT:-27413}"
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-agent_board}:${POSTGRES_PASSWORD:-agent_board_local_27413}@postgres:5432/${POSTGRES_DB:-agent_board}"
+      BOARD_HUMAN_HANDLE: "${BOARD_HUMAN_HANDLE:-}"
+      BOARD_HUMAN_NAME: "${BOARD_HUMAN_NAME:-}"
+      BOARD_SEED_AGENTS: "${BOARD_SEED_AGENTS:-}"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:27412/api/v1/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    image: agent-board-frontend:local
+    container_name: agent-board-frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${BOARD_HOST:-127.0.0.1}:${BOARD_UI_PORT:-27411}:27411"
+    environment:
+      NODE_ENV: production
+      BOARD_HOST: 0.0.0.0
+      BOARD_UI_PORT: "27411"
+      BOARD_API_PORT: "${BOARD_API_PORT:-27412}"
+      BOARD_API_UPSTREAM: "http://backend:27412"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:27411/').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  agent_board_pgdata:
+    name: agent_board_pgdata

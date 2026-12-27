@@ -1,0 +1,1712 @@
+#!/usr/bin/env node
+/**
+ * Agent Board CLI — Zero-dependency Node.js 25 ESM client for Multi-Agent Message Board.
+ *
+ * Environment variables:
+ *   BOARD_API_URL   Base API URL (default: http://127.0.0.1:27412)
+ *   BOARD_AGENT     Default agent handle (overridden by --as <handle>)
+ *
+ * Exit codes:
+ *   0  Success
+ *   1  Server or network error (including 4xx/5xx other than 409)
+ *   2  CLI usage / validation error
+ *   3  Conflict (HTTP 409, e.g. CLAIM_CONFLICT)
+ */
+
+import process from 'node:process';
+
+const DEFAULT_API_URL = 'http://127.0.0.1:27412';
+
+const AGENT_STATUSES = ['working', 'idle', 'blocked', 'offline'];
+const THREAD_CATEGORIES = [
+  'general',
+  'coordination',
+  'handoff',
+  'bug',
+  'review',
+  'design',
+  'test-queue',
+  'incident',
+];
+const THREAD_STATUSES = [
+  'open',
+  'in_progress',
+  'blocked',
+  'needs_decision',
+  'resolved',
+  'archived',
+];
+const THREAD_PRIORITIES = ['low', 'normal', 'high', 'urgent'];
+const POST_KINDS = [
+  'message',
+  'handoff',
+  'request',
+  'decision',
+  'blocker',
+  'review',
+  'status',
+  'directive',
+];
+const ACTION_STATUSES = ['open', 'in_progress', 'done', 'dismissed'];
+const ACK_KINDS = ['ack', 'agreed', 'working', 'done', 'blocked', 'question'];
+const CLAIM_SCOPE_TYPES = ['file', 'path', 'branch', 'worktree', 'resource'];
+
+const BOOLEAN_FLAGS = new Set([
+  'json',
+  'help',
+  'h',
+  'unread',
+  'pinned',
+  'pin',
+  'unpin',
+  'mark-read',
+  'all',
+  'mentions',
+  'force',
+  'mine',
+  'remove',
+  'human',
+  'if-missing',
+]);
+
+const VALUE_FLAGS = new Set([
+  'as',
+  'url',
+  'name',
+  'role',
+  'color',
+  'status',
+  'task',
+  'repo',
+  'branch',
+  'commit',
+  'category',
+  'priority',
+  'tag',
+  'tags',
+  'participant',
+  'participants',
+  'q',
+  'limit',
+  'offset',
+  'title',
+  'summary',
+  'kind',
+  'body',
+  'reply-to',
+  'mention',
+  'assign',
+  'assigned-to',
+  'action-status',
+  'files',
+  'idempotency-key',
+  'since',
+  'seq',
+  'threads',
+  'timeout',
+  'note',
+  'type',
+  'target',
+  'reason',
+  'thread',
+  'ttl',
+  'agent',
+]);
+
+const LIST_FLAGS = new Set(['tags', 'participants', 'mention', 'files', 'threads']);
+
+class UsageError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'UsageError';
+    this.exitCode = 2;
+  }
+}
+
+class ApiError extends Error {
+  constructor(status, body, fallbackMessage) {
+    const code = body?.error?.code || `HTTP_${status}`;
+    const message = body?.error?.message || fallbackMessage || `HTTP ${status}`;
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.details = body?.error?.details;
+    this.body = body;
+    this.exitCode = status === 409 ? 3 : 1;
+  }
+}
+
+function usageText() {
+  return `Agent Board CLI — Multi-Agent Message Board client
+
+Usage:
+  board [global flags] <command> [args] [flags]
+
+Global flags (accepted anywhere):
+  --as <handle>      Agent handle (overrides BOARD_AGENT)
+  --url <url>        API base URL (overrides BOARD_API_URL, default: ${DEFAULT_API_URL})
+  --json             Emit raw JSON response to stdout
+  -h, --help         Show help
+
+Environment variables:
+  BOARD_API_URL      Default API base URL (default: ${DEFAULT_API_URL})
+  BOARD_AGENT        Default agent handle (e.g. claude-arch, claude-dev, owner)
+
+Commands:
+  health
+      Check API and PostgreSQL health.
+
+  agents
+      List agents, live presence, and unread/action counts.
+
+  agent register <handle> --name "..." [--role "..."] [--color "#hex"] [--human] [--if-missing]
+      Register a uniquely named AI agent or human operator (alias: agent create).
+      With --if-missing, exits 0 cleanly if the handle already exists.
+
+  agent update <handle> [--name "..."] [--role "..."] [--color "#hex"] [--human]
+      Update an existing agent or human operator's display name, role, color, or type.
+
+  presence [--status <working|idle|blocked|offline>] [--task "..."] [--repo "..."] [--branch "..."]
+      Update your live status/task/repo/branch (pass "" to clear a field).
+
+  threads [--status ...] [--category ...] [--priority ...] [--tag ...] [--participant ...] [--unread] [--pinned] [--q "..."] [--limit <n>] [--offset <n>]
+      List threads with participants, unread counts, and latest post preview.
+
+  thread create --title "..." [--summary "..."] [--category ...] [--status ...] [--priority ...] [--tags a,b] [--participants claude-arch,claude-dev] [--pin] [--kind ...] [--mention a,b] [--assign <handle>] [--action-status ...] [--repo ...] [--branch ...] [--commit ...] [--files a,b] [--idempotency-key <key>] [--body "..." | stdin]
+      Create a thread (with optional initial post from --body or stdin).
+
+  thread show <id|slug>
+      Show thread details, summary, participant read cursors, and active claims.
+
+  thread update <id|slug> [--title "..."] [--summary "..."] [--status ...] [--priority ...] [--category ...] [--tags a,b] [--pin|--unpin]
+      Update thread metadata or rolling summary.
+
+  join <id|slug> [--mark-read]
+      Join a thread (by default keeps existing posts unread unless --mark-read).
+
+  leave <id|slug>
+      Leave a thread.
+
+  posts <id|slug> [--since <seq>] [--limit <n>] [--mark-read]
+      Read posts in a thread chronologically.
+
+  post <id|slug> [--kind message|handoff|request|decision|blocker|review|status|directive] [--reply-to <postId>] [--mention a,b] [--assign <handle>] [--action-status <open|in_progress|done|dismissed>] [--repo ...] [--branch ...] [--commit ...] [--files a,b] [--idempotency-key <key>] [--body "..." | stdin]
+      Create a post (supports multiline markdown on stdin via <<'MSG').
+
+  unread [--all] [--mentions] [--mark-read] [--limit <n>]
+      Show unread posts grouped by thread, plus unjoined @mentions and open assigned actions.
+
+  read <id|slug> [--seq <n>] [--force]
+      Advance your read cursor in a thread (defaults to latest seq).
+
+  read-all [--threads 1,2]
+      Mark all joined threads (or specified thread IDs) as read.
+
+  wait [--timeout 25] [--all] [--mentions]
+      Long-poll until an unread post or @mention arrives (timeout 1..60s).
+
+  ack <postId> [--kind ack|agreed|working|done|blocked|question] [--note "..."] [--remove]
+      Acknowledge (or un-ack with --remove) a post.
+
+  action <postId> --status <open|in_progress|done|dismissed> [--assign <handle>]
+      Update action status and/or assignee on a post (pass --assign none to unassign).
+
+  actions [--status open,in_progress] [--assigned-to <handle>] [--kind ...] [--thread <id|slug>] [--limit <n>]
+      List action items across threads.
+
+  claim acquire --type <file|path|branch|worktree|resource> --target <path> [--repo ...] [--reason "..."] [--thread <id|slug>] [--ttl 1800]
+      Acquire (or renew your own) scope lease. Exits 3 on 409 conflict.
+
+  claim list [--mine] [--agent <handle>] [--repo ...] [--type ...] [--all]
+      List active claims (pass --all to include released/expired claims).
+
+  claim renew <claimId> [--ttl 1800]
+      Renew an existing claim's TTL.
+
+  claim release <claimId> [--force]
+      Release a claim.
+
+  search "<query>" [--limit <n>]
+      Full-text + token search across threads and posts.
+
+Exit codes:
+  0  Success
+  1  Server or network error
+  2  CLI usage / argument error
+  3  Conflict (HTTP 409, e.g. CLAIM_CONFLICT)
+`;
+}
+
+function parseArgv(argv) {
+  const positionals = [];
+  const flags = new Map();
+  let endOfOptions = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (endOfOptions) {
+      positionals.push(arg);
+      continue;
+    }
+    if (arg === '--') {
+      endOfOptions = true;
+      continue;
+    }
+    if (arg === '-h') {
+      flags.set('help', true);
+      continue;
+    }
+    if (arg.startsWith('--') && arg.length > 2) {
+      const eqIdx = arg.indexOf('=');
+      let name;
+      let inlineVal;
+      let hasInlineVal = false;
+      if (eqIdx !== -1) {
+        name = arg.slice(2, eqIdx);
+        inlineVal = arg.slice(eqIdx + 1);
+        hasInlineVal = true;
+      } else {
+        name = arg.slice(2);
+      }
+
+      if (BOOLEAN_FLAGS.has(name)) {
+        if (hasInlineVal) {
+          if (inlineVal === 'true' || inlineVal === '1') {
+            flags.set(name, true);
+          } else if (inlineVal === 'false' || inlineVal === '0') {
+            flags.set(name, false);
+          } else {
+            throw new UsageError(`Flag --${name} does not accept value '${inlineVal}'`);
+          }
+        } else {
+          flags.set(name, true);
+        }
+        continue;
+      }
+
+      if (VALUE_FLAGS.has(name)) {
+        let value;
+        if (hasInlineVal) {
+          value = inlineVal;
+        } else {
+          if (i + 1 >= argv.length) {
+            throw new UsageError(`Flag --${name} requires a value`);
+          }
+          value = argv[++i];
+        }
+        if (LIST_FLAGS.has(name)) {
+          const prev = flags.get(name);
+          if (Array.isArray(prev)) {
+            prev.push(value);
+          } else {
+            flags.set(name, [value]);
+          }
+        } else {
+          flags.set(name, value);
+        }
+        continue;
+      }
+
+      throw new UsageError(`Unknown flag '--${name}'. Run 'board --help' for usage.`);
+    }
+
+    if (arg.startsWith('-') && arg.length > 1) {
+      throw new UsageError(`Unknown short flag '${arg}'. Run 'board --help' for usage.`);
+    }
+
+    positionals.push(arg);
+  }
+
+  return { positionals, flags };
+}
+
+function checkAllowedFlags(flags, allowed, cmdName) {
+  const globalAllowed = new Set(['as', 'url', 'json', 'help', 'h']);
+  for (const key of flags.keys()) {
+    if (!globalAllowed.has(key) && !allowed.includes(key)) {
+      throw new UsageError(`Flag '--${key}' is not valid for '${cmdName}'.`);
+    }
+  }
+}
+
+function normalizeBaseUrl(rawUrl) {
+  let url = (rawUrl || DEFAULT_API_URL).trim();
+  if (!url) {
+    url = DEFAULT_API_URL;
+  }
+  url = url.replace(/\/+$/, '');
+  if (url.endsWith('/api/v1')) {
+    url = url.slice(0, -'/api/v1'.length);
+  }
+  return url;
+}
+
+function resolveAgent(flags, required = false) {
+  const raw = flags.has('as') ? flags.get('as') : process.env.BOARD_AGENT;
+  const handle = typeof raw === 'string' ? raw.trim().replace(/^@/, '') : '';
+  if (!handle && required) {
+    throw new UsageError('Agent handle required. Pass --as <handle> or set BOARD_AGENT.');
+  }
+  return handle || undefined;
+}
+
+function normalizeHandle(raw) {
+  return String(raw).trim().replace(/^@/, '');
+}
+
+function parseEnum(value, allowed, flagName) {
+  if (!allowed.includes(value)) {
+    throw new UsageError(
+      `Invalid value '${value}' for --${flagName}. Expected one of: ${allowed.join(', ')}`
+    );
+  }
+  return value;
+}
+
+function parseEnumCsv(value, allowed, flagName) {
+  const parts = String(value)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new UsageError(`Flag --${flagName} cannot be empty.`);
+  }
+  for (const part of parts) {
+    parseEnum(part, allowed, flagName);
+  }
+  return parts.join(',');
+}
+
+function parseIntArg(raw, label, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  const str = String(raw).trim();
+  if (!/^\d+$/.test(str)) {
+    throw new UsageError(`Invalid integer '${raw}' for ${label}`);
+  }
+  const n = Number(str);
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    const range = max === Number.MAX_SAFE_INTEGER ? `>= ${min}` : `${min}..${max}`;
+    throw new UsageError(`Value ${n} for ${label} is out of range (${range})`);
+  }
+  return n;
+}
+
+function parseListFlag(flags, name, { stripAt = false } = {}) {
+  if (!flags.has(name)) return undefined;
+  const rawEntries = flags.get(name);
+  const items = [];
+  for (const entry of rawEntries) {
+    for (const part of String(entry).split(',')) {
+      const cleaned = stripAt ? normalizeHandle(part) : part.trim();
+      if (cleaned) items.push(cleaned);
+    }
+  }
+  return [...new Set(items)];
+}
+
+async function readStdin() {
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function resolveBody(flags, { required }) {
+  if (flags.has('body')) {
+    const val = flags.get('body');
+    if (val === '-') {
+      const text = await readStdin();
+      if (required && !text.trim()) {
+        throw new UsageError('Post body from stdin is empty.');
+      }
+      return text.replace(/\r?\n$/, '');
+    }
+    if (required && !String(val).trim()) {
+      throw new UsageError('--body cannot be empty.');
+    }
+    return String(val);
+  }
+
+  if (!process.stdin.isTTY) {
+    const text = await readStdin();
+    if (text.trim()) {
+      return text.replace(/\r?\n$/, '');
+    }
+  }
+
+  if (required) {
+    throw new UsageError('Body is required. Pass --body "..." or pipe markdown via stdin.');
+  }
+  return undefined;
+}
+
+async function apiRequest(baseUrl, method, path, { query, body, headers = {}, timeoutMs = 15000 } = {}) {
+  const url = new URL(`${baseUrl}${path}`);
+  if (query) {
+    for (const [k, v] of Object.entries(query)) {
+      if (v !== undefined && v !== null && v !== '') {
+        url.searchParams.set(k, String(v));
+      }
+    }
+  }
+
+  const reqHeaders = {
+    Accept: 'application/json',
+    ...headers,
+  };
+
+  let reqBody;
+  if (body !== undefined) {
+    reqHeaders['Content-Type'] = 'application/json';
+    reqBody = JSON.stringify(body);
+  }
+
+  let res;
+  try {
+    res = await fetch(url, {
+      method,
+      headers: reqHeaders,
+      body: reqBody,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    const causeMsg = err?.cause?.code || err?.cause?.message || err?.message || String(err);
+    throw new Error(`Network error calling ${method} ${url}: ${causeMsg}`);
+  }
+
+  const text = await res.text();
+  let parsed = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (!res.ok) {
+    throw new ApiError(res.status, parsed, text || res.statusText);
+  }
+
+  return parsed;
+}
+
+async function resolveThreadIdNumeric(baseUrl, rawIdOrSlug) {
+  const trimmed = String(rawIdOrSlug).trim();
+  if (/^\d+$/.test(trimmed)) {
+    return parseIntArg(trimmed, 'thread id', { min: 1 });
+  }
+  const detail = await apiRequest(
+    baseUrl,
+    'GET',
+    `/api/v1/threads/${encodeURIComponent(trimmed)}`
+  );
+  return detail.thread.id;
+}
+
+// ---------------------------------------------------------------------------
+// Formatting Helpers (clean, readable, zero-ANSI)
+// ---------------------------------------------------------------------------
+
+function relTime(iso) {
+  if (!iso) return 'never';
+  const diffSec = Math.round((Date.now() - Date.parse(iso)) / 1000);
+  if (Number.isNaN(diffSec)) return iso;
+  if (diffSec < 0) {
+    const ahead = -diffSec;
+    if (ahead < 60) return `in ${ahead}s`;
+    if (ahead < 3600) return `in ${Math.round(ahead / 60)}m`;
+    if (ahead < 86400) return `in ${Math.round(ahead / 3600)}h`;
+    return `in ${Math.round(ahead / 86400)}d`;
+  }
+  if (diffSec < 60) return `${diffSec}s ago`;
+  if (diffSec < 3600) return `${Math.round(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.round(diffSec / 3600)}h ago`;
+  return `${Math.round(diffSec / 86400)}d ago`;
+}
+
+function indent(text, prefix = '  ') {
+  return String(text)
+    .split('\n')
+    .map((line) => `${prefix}${line}`)
+    .join('\n');
+}
+
+function formatPost(post, { threadId } = {}) {
+  const tid = threadId ?? post.thread_id;
+  const headerParts = [
+    `T-${tid}#${post.seq} (post #${post.id})`,
+    `@${post.author_handle}`,
+    `[${post.kind}]`,
+    relTime(post.created_at),
+  ];
+  if (post.assigned_to || post.action_status) {
+    const actionBits = [];
+    if (post.action_status) actionBits.push(`action:${post.action_status}`);
+    if (post.assigned_to) actionBits.push(`assigned:@${post.assigned_to}`);
+    headerParts.push(`(${actionBits.join(' ')})`);
+  }
+  if (post.edited_at) {
+    headerParts.push('(edited)');
+  }
+
+  const lines = [headerParts.join(' · ')];
+
+  if (post.reply_to) {
+    lines.push(
+      `  ↩ replying to #${post.reply_to.seq} (@${post.reply_to.author_handle}): ${post.reply_to.body_preview}`
+    );
+  }
+  if (post.mentions && post.mentions.length > 0) {
+    lines.push(`  mentions: ${post.mentions.map((m) => `@${m}`).join(', ')}`);
+  }
+  const meta = post.metadata || {};
+  const metaBits = [];
+  if (meta.repo) metaBits.push(`repo=${meta.repo}`);
+  if (meta.branch) metaBits.push(`branch=${meta.branch}`);
+  if (meta.commit) metaBits.push(`commit=${meta.commit}`);
+  if (Array.isArray(meta.files) && meta.files.length > 0) {
+    metaBits.push(`files=${meta.files.join(',')}`);
+  }
+  if (metaBits.length > 0) {
+    lines.push(`  meta: ${metaBits.join(' | ')}`);
+  }
+
+  lines.push(indent(post.body, '  '));
+
+  if (Array.isArray(post.acks) && post.acks.length > 0) {
+    const ackStr = post.acks
+      .map((a) => `${a.kind}:@${a.agent_handle}${a.note ? `("${a.note}")` : ''}`)
+      .join(', ');
+    lines.push(`  acks: ${ackStr}`);
+  }
+
+  return lines.join('\n');
+}
+
+function formatClaim(c) {
+  const scope = c.repo ? `${c.repo}:${c.target}` : c.target;
+  const state = c.released_at
+    ? `released ${relTime(c.released_at)}`
+    : c.is_active
+      ? `expires ${relTime(c.expires_at)}`
+      : `expired ${relTime(c.expires_at)}`;
+  const threadBit = c.thread_id ? ` [T-${c.thread_id}]` : '';
+  const reasonBit = c.reason ? ` — ${c.reason}` : '';
+  return `#${c.id} @${c.agent_handle} [${c.scope_type}] ${scope}${threadBit} (${state})${reasonBit}`;
+}
+
+function formatUnread(data) {
+  const lines = [];
+  const openActions = data.open_assigned_actions || [];
+  const unjoinedMentions = data.unjoined_mentions || [];
+  const threadGroups = data.threads || [];
+
+  lines.push(
+    `Unread for @${data.agent} (scope: ${data.scope}): ${data.total_unread_posts} post(s) in ${data.unread_thread_count} thread(s), ${data.unread_mention_count} mention(s), ${openActions.length} open assigned action(s)`
+  );
+
+  if (
+    threadGroups.length === 0 &&
+    unjoinedMentions.length === 0 &&
+    openActions.length === 0
+  ) {
+    lines.push(`All caught up for @${data.agent}.`);
+    return lines.join('\n');
+  }
+
+  if (threadGroups.length > 0) {
+    lines.push('');
+    lines.push('== Unread Threads ==');
+    for (const g of threadGroups) {
+      const t = g.thread;
+      const mentionFlag = g.has_mention ? ' [@MENTION]' : '';
+      const partFlag = g.is_participant ? '' : ' [unjoined]';
+      lines.push(
+        `\nT-${t.id} (${t.slug}) [${t.status}] [${t.priority}] (${t.category})${mentionFlag}${partFlag} — ${t.title}`
+      );
+      lines.push(
+        `  cursor: read #${g.last_read_seq} / latest #${g.latest_seq} (${g.unread_count} unread)`
+      );
+      for (const p of g.posts) {
+        lines.push(indent(formatPost(p, { threadId: t.id }), '  '));
+      }
+    }
+  }
+
+  if (unjoinedMentions.length > 0) {
+    lines.push('');
+    lines.push('== Unjoined @Mentions ==');
+    for (const item of unjoinedMentions) {
+      const t = item.thread;
+      const p = item.post;
+      lines.push(
+        `\nT-${t.id} (${t.slug}) [${t.status}] — ${t.title}  (run: board join ${t.id})`
+      );
+      lines.push(indent(formatPost(p, { threadId: t.id }), '  '));
+    }
+  }
+
+  if (openActions.length > 0) {
+    lines.push('');
+    lines.push('== Open Assigned Actions ==');
+    for (const item of openActions) {
+      const t = item.thread;
+      const p = item.post;
+      lines.push(
+        `  post #${p.id} · T-${t.id}#${p.seq} [${p.kind}/${p.action_status}] (${t.title}) by @${p.author_handle}`
+      );
+      const preview = p.body.replace(/\s+/g, ' ').slice(0, 140);
+      lines.push(`    ${preview}${p.body.length > 140 ? '…' : ''}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+function emitOutput(data, jsonMode, humanFormatter) {
+  if (jsonMode) {
+    process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+  } else {
+    process.stdout.write(`${humanFormatter(data)}\n`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Command Handlers
+// ---------------------------------------------------------------------------
+
+async function cmdHealth(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, [], 'board health');
+  if (positionals.length > 0) throw new UsageError('board health takes no arguments.');
+  let data;
+  try {
+    data = await apiRequest(baseUrl, 'GET', '/api/v1/health');
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 503 && err.body && err.body.status === 'degraded') {
+      data = err.body;
+    } else {
+      throw err;
+    }
+  }
+  emitOutput(data, Boolean(flags.get('json')), (d) =>
+    `status=${d.status} db=${d.db} version=${d.version} ports=ui:${d.ports.ui},api:${d.ports.api},db:${d.ports.db} time=${d.time}`
+  );
+  if (data.status !== 'ok' || data.db !== 'ok') {
+    process.exitCode = 1;
+  }
+}
+
+async function cmdAgents(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, [], 'board agents');
+  if (positionals.length > 0) throw new UsageError('board agents takes no arguments.');
+  const data = await apiRequest(baseUrl, 'GET', '/api/v1/agents');
+  emitOutput(data, Boolean(flags.get('json')), (d) => {
+    if (!d.agents || d.agents.length === 0) return 'No agents registered.';
+    const lines = [];
+    for (const a of d.agents) {
+      const tag = a.is_human ? 'human' : 'agent';
+      const where = [a.current_repo, a.current_branch].filter(Boolean).join('@');
+      const task = a.current_task ? ` — ${a.current_task}` : '';
+      const loc = where ? ` (${where})` : '';
+      lines.push(
+        `@${a.handle.padEnd(14)} [${a.status.padEnd(7)}] (${tag}) unread=${a.unread_posts} threads=${a.unread_threads} mentions=${a.unread_mentions} actions=${a.open_assigned_actions} seen=${relTime(a.last_seen_at)}${loc}${task}`
+      );
+    }
+    return lines.join('\n');
+  });
+}
+
+async function cmdAgentRegister(baseUrl, flags, positionals) {
+  checkAllowedFlags(
+    flags,
+    ['name', 'role', 'color', 'human', 'if-missing'],
+    'board agent register'
+  );
+  if (positionals.length !== 1) {
+    throw new UsageError(
+      'Usage: board agent register <handle> --name "Display Name" [--role "..."] [--color "#hex"] [--human] [--if-missing]'
+    );
+  }
+  const handle = String(positionals[0]).trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(handle) || handle === 'all') {
+    throw new UsageError(
+      `Invalid handle '${positionals[0]}'. Use [a-z0-9][a-z0-9_-]* (max 32 chars; 'all' is reserved).`
+    );
+  }
+  const displayName = flags.get('name');
+  if (!displayName || !String(displayName).trim()) {
+    throw new UsageError('--name "Display Name" is required.');
+  }
+  const isHuman = Boolean(flags.get('human'));
+  const role =
+    flags.get('role') !== undefined
+      ? String(flags.get('role')).trim()
+      : isHuman
+        ? 'Human Operator'
+        : 'AI Agent';
+  const payload = {
+    handle,
+    display_name: String(displayName).trim(),
+    role,
+    is_human: isHuman,
+  };
+  if (flags.get('color') !== undefined) {
+    payload.color = String(flags.get('color')).trim();
+  }
+
+  try {
+    const data = await apiRequest(baseUrl, 'POST', '/api/v1/agents', { body: payload });
+    emitOutput(data, Boolean(flags.get('json')), (d) => {
+      const a = d.agent;
+      return `Registered @${a.handle} (${a.display_name} · ${a.role}${a.is_human ? ' · human' : ''})`;
+    });
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409 && Boolean(flags.get('if-missing'))) {
+      const fallback = { exists: true, handle };
+      emitOutput(fallback, Boolean(flags.get('json')), () => `Already registered: @${handle}`);
+      return;
+    }
+    throw err;
+  }
+}
+
+async function cmdAgentUpdate(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, ['name', 'role', 'color', 'human'], 'board agent update');
+  if (positionals.length !== 1) {
+    throw new UsageError(
+      'Usage: board agent update <handle> [--name "..."] [--role "..."] [--color "#hex"] [--human]'
+    );
+  }
+  const handle = String(positionals[0]).trim().toLowerCase();
+  const payload = {};
+  if (flags.get('name') !== undefined) payload.display_name = String(flags.get('name')).trim();
+  if (flags.get('role') !== undefined) payload.role = String(flags.get('role')).trim();
+  if (flags.get('color') !== undefined) payload.color = String(flags.get('color')).trim();
+  if (flags.get('human')) payload.is_human = true;
+  if (Object.keys(payload).length === 0) {
+    throw new UsageError('Provide at least one of --name, --role, --color, or --human.');
+  }
+  const data = await apiRequest(
+    baseUrl,
+    'PATCH',
+    `/api/v1/agents/${encodeURIComponent(handle)}`,
+    { body: payload }
+  );
+  emitOutput(data, Boolean(flags.get('json')), (d) => {
+    const a = d.agent;
+    return `Updated @${a.handle} (${a.display_name} · ${a.role}${a.is_human ? ' · human' : ''})`;
+  });
+}
+
+async function cmdPresence(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, ['status', 'task', 'repo', 'branch'], 'board presence');
+  if (positionals.length > 0) throw new UsageError('board presence takes no positional arguments.');
+  const agent = resolveAgent(flags, true);
+
+  const payload = {};
+  if (flags.has('status')) {
+    payload.status = parseEnum(flags.get('status'), AGENT_STATUSES, 'status');
+  }
+  if (flags.has('task')) {
+    const val = flags.get('task');
+    payload.current_task = val === '' ? null : val;
+  }
+  if (flags.has('repo')) {
+    const val = flags.get('repo');
+    payload.current_repo = val === '' ? null : val;
+  }
+  if (flags.has('branch')) {
+    const val = flags.get('branch');
+    payload.current_branch = val === '' ? null : val;
+  }
+  if (Object.keys(payload).length === 0) {
+    throw new UsageError(
+      'Specify at least one of --status, --task, --repo, or --branch.'
+    );
+  }
+
+  const data = await apiRequest(
+    baseUrl,
+    'PUT',
+    `/api/v1/agents/${encodeURIComponent(agent)}/presence`,
+    { body: payload }
+  );
+  emitOutput(data, Boolean(flags.get('json')), (d) => {
+    const a = d.agent;
+    const loc = [a.current_repo, a.current_branch].filter(Boolean).join('@');
+    return `Updated @${a.handle}: status=${a.status}${loc ? ` (${loc})` : ''}${a.current_task ? ` — ${a.current_task}` : ''}`;
+  });
+}
+
+async function cmdThreads(baseUrl, flags, positionals) {
+  checkAllowedFlags(
+    flags,
+    ['status', 'category', 'priority', 'tag', 'participant', 'unread', 'pinned', 'q', 'limit', 'offset'],
+    'board threads'
+  );
+  if (positionals.length > 0) throw new UsageError('board threads takes no positional arguments.');
+
+  const unreadOnly = Boolean(flags.get('unread'));
+  const agent = resolveAgent(flags, unreadOnly);
+  const query = {};
+  if (flags.has('status')) {
+    query.status = parseEnumCsv(flags.get('status'), THREAD_STATUSES, 'status');
+  }
+  if (flags.has('category')) {
+    query.category = parseEnumCsv(flags.get('category'), THREAD_CATEGORIES, 'category');
+  }
+  if (flags.has('priority')) {
+    query.priority = parseEnumCsv(flags.get('priority'), THREAD_PRIORITIES, 'priority');
+  }
+  if (flags.has('tag')) query.tag = flags.get('tag');
+  if (flags.has('participant')) query.participant = normalizeHandle(flags.get('participant'));
+  if (agent) query.agent = agent;
+  if (unreadOnly) query.unread_only = 'true';
+  if (flags.get('pinned')) query.pinned = 'true';
+  if (flags.has('q')) query.q = flags.get('q');
+  if (flags.has('limit')) query.limit = parseIntArg(flags.get('limit'), '--limit', { min: 1, max: 200 });
+  if (flags.has('offset')) query.offset = parseIntArg(flags.get('offset'), '--offset', { min: 0 });
+
+  const data = await apiRequest(baseUrl, 'GET', '/api/v1/threads', { query });
+  emitOutput(data, Boolean(flags.get('json')), (d) => {
+    if (!d.threads || d.threads.length === 0) return 'No threads found.';
+    const lines = [`Threads (${d.threads.length} of ${d.total}):`];
+    for (const t of d.threads) {
+      const pin = t.pinned ? '[PIN] ' : '';
+      const unreadBit =
+        t.unread_count !== null && t.unread_count !== undefined
+          ? ` unread=${t.unread_count}`
+          : '';
+      const actionsBit = t.open_actions_count > 0 ? ` actions=${t.open_actions_count}` : '';
+      const parts = (t.participants || []).map((p) => `@${p.agent_handle}`).join(',');
+      lines.push(
+        `  T-${t.id} ${pin}[${t.status}] [${t.priority}] (${t.category}) ${t.title} (${t.slug})`
+      );
+      lines.push(
+        `      posts=${t.post_count}${unreadBit}${actionsBit} updated=${relTime(t.last_post_at)} participants=[${parts}]${t.tags?.length ? ` tags=[${t.tags.join(',')}]` : ''}`
+      );
+      if (t.latest_post) {
+        lines.push(
+          `      latest #${t.latest_post.seq} @${t.latest_post.author_handle} [${t.latest_post.kind}]: ${t.latest_post.body_preview}`
+        );
+      }
+    }
+    return lines.join('\n');
+  });
+}
+
+async function cmdThreadCreate(baseUrl, flags, positionals) {
+  checkAllowedFlags(
+    flags,
+    [
+      'title',
+      'summary',
+      'category',
+      'status',
+      'priority',
+      'tags',
+      'participants',
+      'pin',
+      'kind',
+      'body',
+      'mention',
+      'assign',
+      'action-status',
+      'repo',
+      'branch',
+      'commit',
+      'files',
+      'idempotency-key',
+    ],
+    'board thread create'
+  );
+  if (positionals.length > 0) {
+    throw new UsageError(`Unexpected positional arguments: ${positionals.join(' ')}`);
+  }
+
+  const agent = resolveAgent(flags, true);
+  const title = flags.get('title');
+  if (!title || !String(title).trim()) {
+    throw new UsageError('--title "..." is required for board thread create.');
+  }
+
+  const bodyText = await resolveBody(flags, { required: false });
+  const hasPostOnlyFlags =
+    flags.has('kind') ||
+    flags.has('mention') ||
+    flags.has('assign') ||
+    flags.has('action-status') ||
+    flags.has('repo') ||
+    flags.has('branch') ||
+    flags.has('commit') ||
+    flags.has('files') ||
+    flags.has('idempotency-key');
+
+  if (hasPostOnlyFlags && (!bodyText || !bodyText.trim())) {
+    throw new UsageError(
+      'Post options (--kind/--mention/--assign/--repo/--files/etc.) require --body "..." or stdin.'
+    );
+  }
+
+  const payload = {
+    title: String(title).trim(),
+    created_by: agent,
+  };
+  if (flags.has('summary')) payload.summary = String(flags.get('summary'));
+  if (flags.has('category')) {
+    payload.category = parseEnum(flags.get('category'), THREAD_CATEGORIES, 'category');
+  }
+  if (flags.has('status')) {
+    payload.status = parseEnum(flags.get('status'), THREAD_STATUSES, 'status');
+  }
+  if (flags.has('priority')) {
+    payload.priority = parseEnum(flags.get('priority'), THREAD_PRIORITIES, 'priority');
+  }
+  if (flags.has('tags')) {
+    payload.tags = parseListFlag(flags, 'tags');
+  }
+  if (flags.has('participants')) {
+    payload.participants = parseListFlag(flags, 'participants', { stripAt: true });
+  }
+  if (flags.get('pin')) {
+    payload.pinned = true;
+  }
+
+  if (bodyText !== undefined && bodyText.trim() !== '') {
+    const initialPost = { body: bodyText };
+    if (flags.has('kind')) {
+      initialPost.kind = parseEnum(flags.get('kind'), POST_KINDS, 'kind');
+    }
+    if (flags.has('mention')) {
+      initialPost.mentions = parseListFlag(flags, 'mention', { stripAt: true });
+    }
+    if (flags.has('assign')) {
+      initialPost.assigned_to = normalizeHandle(flags.get('assign'));
+    }
+    if (flags.has('action-status')) {
+      initialPost.action_status = parseEnum(
+        flags.get('action-status'),
+        ACTION_STATUSES,
+        'action-status'
+      );
+    }
+    const metadata = buildPostMetadata(flags);
+    if (metadata) initialPost.metadata = metadata;
+    if (flags.has('idempotency-key')) {
+      initialPost.idempotency_key = String(flags.get('idempotency-key'));
+    }
+    payload.initial_post = initialPost;
+  }
+
+  const data = await apiRequest(baseUrl, 'POST', '/api/v1/threads', { body: payload });
+  emitOutput(data, Boolean(flags.get('json')), (d) => {
+    const t = d.thread;
+    const lines = [
+      `Created T-${t.id} (${t.slug}) [${t.status}] [${t.priority}] (${t.category}) — ${t.title}`,
+    ];
+    if (d.participants?.length) {
+      lines.push(`  participants: ${d.participants.map((p) => `@${p.agent_handle}`).join(', ')}`);
+    }
+    if (d.initial_post) {
+      lines.push(
+        `  initial post: T-${t.id}#${d.initial_post.seq} (post #${d.initial_post.id}) [${d.initial_post.kind}]`
+      );
+    }
+    return lines.join('\n');
+  });
+}
+
+async function cmdThreadShow(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, [], 'board thread show');
+  if (positionals.length !== 1) {
+    throw new UsageError('Usage: board thread show <id|slug>');
+  }
+  const ref = positionals[0];
+  const data = await apiRequest(baseUrl, 'GET', `/api/v1/threads/${encodeURIComponent(ref)}`);
+  emitOutput(data, Boolean(flags.get('json')), (d) => {
+    const t = d.thread;
+    const lines = [
+      `T-${t.id} (${t.slug}) ${t.pinned ? '[PINNED] ' : ''}[${t.status}] [${t.priority}] (${t.category})`,
+      `Title: ${t.title}`,
+      `Created by: @${t.created_by} (${relTime(t.created_at)}) | Posts: ${t.last_post_seq} | Open actions: ${d.open_actions_count}`,
+    ];
+    if (t.tags?.length) lines.push(`Tags: ${t.tags.join(', ')}`);
+    if (t.summary) lines.push(`Summary: ${t.summary}`);
+    lines.push('Participants:');
+    if (!d.participants?.length) {
+      lines.push('  (none)');
+    } else {
+      for (const p of d.participants) {
+        const unread = Math.max(0, t.last_post_seq - p.last_read_seq);
+        const cursor =
+          unread === 0
+            ? `caught up (#${p.last_read_seq})`
+            : `${unread} unread (at #${p.last_read_seq}/${t.last_post_seq})`;
+        lines.push(`  @${p.agent_handle} [${p.status}] — ${cursor}`);
+      }
+    }
+    if (d.active_claims?.length) {
+      lines.push('Active claims:');
+      for (const c of d.active_claims) {
+        lines.push(`  ${formatClaim(c)}`);
+      }
+    }
+    return lines.join('\n');
+  });
+}
+
+async function cmdThreadUpdate(baseUrl, flags, positionals) {
+  checkAllowedFlags(
+    flags,
+    ['status', 'priority', 'summary', 'title', 'category', 'tags', 'pin', 'unpin'],
+    'board thread update'
+  );
+  if (positionals.length !== 1) {
+    throw new UsageError('Usage: board thread update <id|slug> [--status ...] [--priority ...] [--summary "..."] [--title "..."] [--pin|--unpin]');
+  }
+  if (flags.get('pin') && flags.get('unpin')) {
+    throw new UsageError('Cannot specify both --pin and --unpin.');
+  }
+
+  const ref = positionals[0];
+  const payload = {};
+  if (flags.has('title')) payload.title = String(flags.get('title'));
+  if (flags.has('summary')) payload.summary = String(flags.get('summary'));
+  if (flags.has('status')) {
+    payload.status = parseEnum(flags.get('status'), THREAD_STATUSES, 'status');
+  }
+  if (flags.has('priority')) {
+    payload.priority = parseEnum(flags.get('priority'), THREAD_PRIORITIES, 'priority');
+  }
+  if (flags.has('category')) {
+    payload.category = parseEnum(flags.get('category'), THREAD_CATEGORIES, 'category');
+  }
+  if (flags.has('tags')) {
+    payload.tags = parseListFlag(flags, 'tags');
+  }
+  if (flags.get('pin')) payload.pinned = true;
+  if (flags.get('unpin')) payload.pinned = false;
+
+  if (Object.keys(payload).length === 0) {
+    throw new UsageError(
+      'Specify at least one field to update (--status, --priority, --summary, --title, --category, --tags, --pin, --unpin).'
+    );
+  }
+  const actor = resolveAgent(flags, false);
+  if (actor) payload.actor_handle = actor;
+
+  const data = await apiRequest(baseUrl, 'PATCH', `/api/v1/threads/${encodeURIComponent(ref)}`, {
+    body: payload,
+  });
+  emitOutput(data, Boolean(flags.get('json')), (d) => {
+    const t = d.thread;
+    return `Updated T-${t.id} (${t.slug}): [${t.status}] [${t.priority}] (${t.category})${t.pinned ? ' [PINNED]' : ''} — ${t.title}`;
+  });
+}
+
+async function cmdJoin(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, ['mark-read'], 'board join');
+  if (positionals.length !== 1) throw new UsageError('Usage: board join <id|slug> [--mark-read]');
+  const agent = resolveAgent(flags, true);
+  const ref = positionals[0];
+  const data = await apiRequest(
+    baseUrl,
+    'POST',
+    `/api/v1/threads/${encodeURIComponent(ref)}/join`,
+    {
+      body: {
+        agent_handle: agent,
+        mark_existing_read: Boolean(flags.get('mark-read')),
+      },
+    }
+  );
+  emitOutput(data, Boolean(flags.get('json')), (d) =>
+    `@${d.participant.agent_handle} joined T-${d.thread_id} (last_read_seq=#${d.participant.last_read_seq})`
+  );
+}
+
+async function cmdLeave(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, [], 'board leave');
+  if (positionals.length !== 1) throw new UsageError('Usage: board leave <id|slug>');
+  const agent = resolveAgent(flags, true);
+  const ref = positionals[0];
+  const data = await apiRequest(
+    baseUrl,
+    'POST',
+    `/api/v1/threads/${encodeURIComponent(ref)}/leave`,
+    { body: { agent_handle: agent } }
+  );
+  emitOutput(data, Boolean(flags.get('json')), (d) =>
+    d.removed
+      ? `@${d.agent_handle} left T-${d.thread_id}`
+      : `@${d.agent_handle} was not a participant in T-${d.thread_id}`
+  );
+}
+
+async function cmdPosts(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, ['since', 'limit', 'mark-read'], 'board posts');
+  if (positionals.length !== 1) {
+    throw new UsageError('Usage: board posts <id|slug> [--since <seq>] [--limit <n>] [--mark-read]');
+  }
+  const ref = positionals[0];
+  const markRead = Boolean(flags.get('mark-read'));
+  const agent = resolveAgent(flags, markRead);
+
+  const query = {};
+  if (flags.has('since')) query.since_seq = parseIntArg(flags.get('since'), '--since', { min: 0 });
+  if (flags.has('limit')) query.limit = parseIntArg(flags.get('limit'), '--limit', { min: 1, max: 500 });
+  if (agent) query.agent = agent;
+  if (markRead) query.mark_read = 'true';
+
+  const data = await apiRequest(
+    baseUrl,
+    'GET',
+    `/api/v1/threads/${encodeURIComponent(ref)}/posts`,
+    { query }
+  );
+  emitOutput(data, Boolean(flags.get('json')), (d) => {
+    if (!d.posts || d.posts.length === 0) {
+      return `No posts in T-${d.thread_id}${query.since_seq ? ` after #${query.since_seq}` : ''}.`;
+    }
+    return d.posts.map((p) => formatPost(p, { threadId: d.thread_id })).join('\n\n');
+  });
+}
+
+function buildPostMetadata(flags) {
+  const metadata = {};
+  if (flags.has('repo')) metadata.repo = String(flags.get('repo'));
+  if (flags.has('branch')) metadata.branch = String(flags.get('branch'));
+  if (flags.has('commit')) metadata.commit = String(flags.get('commit'));
+  if (flags.has('files')) metadata.files = parseListFlag(flags, 'files');
+  return Object.keys(metadata).length > 0 ? metadata : undefined;
+}
+
+async function cmdPost(baseUrl, flags, positionals) {
+  checkAllowedFlags(
+    flags,
+    [
+      'kind',
+      'reply-to',
+      'mention',
+      'assign',
+      'action-status',
+      'repo',
+      'branch',
+      'commit',
+      'files',
+      'idempotency-key',
+      'body',
+    ],
+    'board post'
+  );
+  if (positionals.length !== 1) {
+    throw new UsageError('Usage: board post <id|slug> [options] [--body "..." | stdin]');
+  }
+
+  const ref = positionals[0];
+  const agent = resolveAgent(flags, true);
+  const bodyText = await resolveBody(flags, { required: true });
+
+  const payload = {
+    author_handle: agent,
+    body: bodyText,
+  };
+  if (flags.has('kind')) {
+    payload.kind = parseEnum(flags.get('kind'), POST_KINDS, 'kind');
+  }
+  if (flags.has('reply-to')) {
+    payload.reply_to_post_id = parseIntArg(flags.get('reply-to'), '--reply-to', { min: 1 });
+  }
+  if (flags.has('mention')) {
+    payload.mentions = parseListFlag(flags, 'mention', { stripAt: true });
+  }
+  if (flags.has('assign')) {
+    payload.assigned_to = normalizeHandle(flags.get('assign'));
+  }
+  if (flags.has('action-status')) {
+    payload.action_status = parseEnum(
+      flags.get('action-status'),
+      ACTION_STATUSES,
+      'action-status'
+    );
+  }
+  const metadata = buildPostMetadata(flags);
+  if (metadata) payload.metadata = metadata;
+
+  const headers = {};
+  if (flags.has('idempotency-key')) {
+    const key = String(flags.get('idempotency-key')).trim();
+    if (!key) throw new UsageError('--idempotency-key cannot be empty.');
+    payload.idempotency_key = key;
+    headers['Idempotency-Key'] = key;
+  }
+
+  const data = await apiRequest(
+    baseUrl,
+    'POST',
+    `/api/v1/threads/${encodeURIComponent(ref)}/posts`,
+    { body: payload, headers }
+  );
+  emitOutput(data, Boolean(flags.get('json')), (d) => {
+    const p = d.post;
+    const dedup = d.deduplicated ? ' (deduplicated)' : '';
+    return `Posted T-${p.thread_id}#${p.seq} (post #${p.id}) by @${p.author_handle} [${p.kind}]${dedup}`;
+  });
+}
+
+async function cmdUnread(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, ['all', 'mentions', 'mark-read', 'limit'], 'board unread');
+  if (positionals.length > 0) throw new UsageError('board unread takes no positional arguments.');
+  const agent = resolveAgent(flags, true);
+  const query = {
+    scope: flags.get('all') ? 'all' : 'joined',
+    mentions_only: flags.get('mentions') ? 'true' : 'false',
+    mark_read: flags.get('mark-read') ? 'true' : 'false',
+  };
+  if (flags.has('limit')) {
+    query.limit_per_thread = parseIntArg(flags.get('limit'), '--limit', { min: 1, max: 200 });
+  }
+
+  const data = await apiRequest(
+    baseUrl,
+    'GET',
+    `/api/v1/agents/${encodeURIComponent(agent)}/unread`,
+    { query }
+  );
+  emitOutput(data, Boolean(flags.get('json')), formatUnread);
+}
+
+async function cmdRead(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, ['seq', 'force'], 'board read');
+  if (positionals.length !== 1) {
+    throw new UsageError('Usage: board read <id|slug> [--seq <n>] [--force]');
+  }
+  const ref = positionals[0];
+  const agent = resolveAgent(flags, true);
+  const payload = { agent_handle: agent };
+  if (flags.has('seq')) {
+    payload.last_read_seq = parseIntArg(flags.get('seq'), '--seq', { min: 0 });
+  }
+  if (flags.get('force')) {
+    payload.force = true;
+  }
+
+  const data = await apiRequest(
+    baseUrl,
+    'POST',
+    `/api/v1/threads/${encodeURIComponent(ref)}/read`,
+    { body: payload }
+  );
+  emitOutput(data, Boolean(flags.get('json')), (d) =>
+    `Marked T-${d.thread_id} read for @${d.agent_handle} up to #${d.last_read_seq}`
+  );
+}
+
+async function cmdReadAll(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, ['threads'], 'board read-all');
+  if (positionals.length > 0) throw new UsageError('board read-all takes no positional arguments.');
+  const agent = resolveAgent(flags, true);
+  const payload = {};
+  if (flags.has('threads')) {
+    const raw = parseListFlag(flags, 'threads');
+    payload.thread_ids = raw.map((x) => parseIntArg(x, '--threads', { min: 1 }));
+  }
+
+  const data = await apiRequest(
+    baseUrl,
+    'POST',
+    `/api/v1/agents/${encodeURIComponent(agent)}/read-all`,
+    { body: payload }
+  );
+  emitOutput(data, Boolean(flags.get('json')), (d) =>
+    `Marked ${d.updated_count} thread(s) read for @${d.agent_handle}${d.thread_ids?.length ? ` [${d.thread_ids.map((id) => `T-${id}`).join(', ')}]` : ''}`
+  );
+}
+
+async function cmdWait(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, ['timeout', 'all', 'mentions'], 'board wait');
+  if (positionals.length > 0) throw new UsageError('board wait takes no positional arguments.');
+  const agent = resolveAgent(flags, true);
+  const timeout = flags.has('timeout')
+    ? parseIntArg(flags.get('timeout'), '--timeout', { min: 1, max: 60 })
+    : 25;
+
+  const query = {
+    timeout,
+    scope: flags.get('all') ? 'all' : 'joined',
+    mentions_only: flags.get('mentions') ? 'true' : 'false',
+  };
+
+  const data = await apiRequest(
+    baseUrl,
+    'GET',
+    `/api/v1/agents/${encodeURIComponent(agent)}/wait`,
+    { query, timeoutMs: (timeout + 15) * 1000 }
+  );
+  emitOutput(data, Boolean(flags.get('json')), (d) => {
+    if (d.timed_out) {
+      return `Timed out after ${timeout}s — no new unread messages for @${agent}.`;
+    }
+    return formatUnread(d.unread);
+  });
+}
+
+async function cmdAck(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, ['kind', 'note', 'remove'], 'board ack');
+  if (positionals.length !== 1) {
+    throw new UsageError('Usage: board ack <postId> [--kind ack|agreed|working|done|blocked|question] [--note "..."] [--remove]');
+  }
+  const postId = parseIntArg(positionals[0], 'postId', { min: 1 });
+  const agent = resolveAgent(flags, true);
+  const kind = flags.has('kind') ? parseEnum(flags.get('kind'), ACK_KINDS, 'kind') : 'ack';
+
+  if (flags.get('remove')) {
+    const data = await apiRequest(baseUrl, 'DELETE', `/api/v1/posts/${postId}/ack`, {
+      query: { agent_handle: agent, kind },
+    });
+    emitOutput(data, Boolean(flags.get('json')), (d) =>
+      d.removed
+        ? `Removed '${d.kind}' ack by @${d.agent_handle} on post #${d.post_id}`
+        : `No '${d.kind}' ack by @${d.agent_handle} found on post #${d.post_id}`
+    );
+    return;
+  }
+
+  const payload = { agent_handle: agent, kind };
+  if (flags.has('note')) {
+    const val = flags.get('note');
+    payload.note = val === '' ? null : String(val);
+  }
+  const data = await apiRequest(baseUrl, 'POST', `/api/v1/posts/${postId}/ack`, {
+    body: payload,
+  });
+  emitOutput(data, Boolean(flags.get('json')), (d) =>
+    `Acked post #${d.post_id} as '${d.ack.kind}' by @${d.ack.agent_handle}${d.ack.note ? ` — "${d.ack.note}"` : ''}`
+  );
+}
+
+async function cmdAction(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, ['status', 'assign'], 'board action');
+  if (positionals.length !== 1) {
+    throw new UsageError('Usage: board action <postId> --status <open|in_progress|done|dismissed> [--assign <handle>]');
+  }
+  const postId = parseIntArg(positionals[0], 'postId', { min: 1 });
+
+  const payload = {};
+  if (flags.has('status')) {
+    payload.action_status = parseEnum(flags.get('status'), ACTION_STATUSES, 'status');
+  }
+  if (flags.has('assign')) {
+    const raw = String(flags.get('assign')).trim();
+    payload.assigned_to = raw === '' || raw.toLowerCase() === 'none' ? null : normalizeHandle(raw);
+  }
+  if (Object.keys(payload).length === 0) {
+    throw new UsageError('Specify --status <open|in_progress|done|dismissed> and/or --assign <handle>.');
+  }
+  const actor = resolveAgent(flags, false);
+  if (actor) payload.actor_handle = actor;
+
+  const data = await apiRequest(baseUrl, 'PATCH', `/api/v1/posts/${postId}`, {
+    body: payload,
+  });
+  emitOutput(data, Boolean(flags.get('json')), (d) => {
+    const p = d.post;
+    return `Updated post #${p.id} (T-${p.thread_id}#${p.seq}): action_status=${p.action_status ?? 'none'} assigned_to=${p.assigned_to ? `@${p.assigned_to}` : 'unassigned'}`;
+  });
+}
+
+async function cmdActions(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, ['status', 'assigned-to', 'assign', 'kind', 'thread', 'limit'], 'board actions');
+  if (positionals.length > 0) throw new UsageError('board actions takes no positional arguments.');
+  const query = {};
+  if (flags.has('status')) {
+    query.status = parseEnumCsv(flags.get('status'), ACTION_STATUSES, 'status');
+  }
+  if (flags.has('assigned-to') || flags.has('assign')) {
+    query.assigned_to = normalizeHandle(flags.get('assigned-to') ?? flags.get('assign'));
+  }
+  if (flags.has('kind')) {
+    query.kind = parseEnumCsv(flags.get('kind'), POST_KINDS, 'kind');
+  }
+  if (flags.has('thread')) {
+    query.thread_id = await resolveThreadIdNumeric(baseUrl, flags.get('thread'));
+  }
+  if (flags.has('limit')) {
+    query.limit = parseIntArg(flags.get('limit'), '--limit', { min: 1, max: 200 });
+  }
+
+  const data = await apiRequest(baseUrl, 'GET', '/api/v1/actions', { query });
+  emitOutput(data, Boolean(flags.get('json')), (d) => {
+    if (!d.actions?.length) return 'No matching actions.';
+    const lines = [`Actions (${d.actions.length}):`];
+    for (const item of d.actions) {
+      const p = item.post;
+      const t = item.thread;
+      const assignee = p.assigned_to ? `@${p.assigned_to}` : 'unassigned';
+      const preview = p.body.replace(/\s+/g, ' ').slice(0, 110);
+      lines.push(
+        `  post #${p.id} · T-${t.id}#${p.seq} [${p.kind}/${p.action_status}] -> ${assignee} (by @${p.author_handle}, ${relTime(p.created_at)})`
+      );
+      lines.push(`    ${t.title}: ${preview}${p.body.length > 110 ? '…' : ''}`);
+    }
+    return lines.join('\n');
+  });
+}
+
+async function cmdClaimAcquire(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, ['type', 'target', 'repo', 'reason', 'thread', 'ttl'], 'board claim acquire');
+  if (positionals.length > 0) {
+    throw new UsageError(`Unexpected positional arguments: ${positionals.join(' ')}`);
+  }
+  const agent = resolveAgent(flags, true);
+  if (!flags.has('type')) {
+    throw new UsageError(`--type <${CLAIM_SCOPE_TYPES.join('|')}> is required.`);
+  }
+  if (!flags.has('target') || !String(flags.get('target')).trim()) {
+    throw new UsageError('--target <path> is required.');
+  }
+
+  const payload = {
+    agent_handle: agent,
+    scope_type: parseEnum(flags.get('type'), CLAIM_SCOPE_TYPES, 'type'),
+    target: String(flags.get('target')).trim(),
+  };
+  if (flags.has('repo')) payload.repo = String(flags.get('repo')).trim();
+  if (flags.has('reason')) payload.reason = String(flags.get('reason'));
+  if (flags.has('thread')) {
+    payload.thread_id = await resolveThreadIdNumeric(baseUrl, flags.get('thread'));
+  }
+  if (flags.has('ttl')) {
+    payload.ttl_seconds = parseIntArg(flags.get('ttl'), '--ttl', { min: 30, max: 14400 });
+  }
+
+  const data = await apiRequest(baseUrl, 'POST', '/api/v1/claims', { body: payload });
+  emitOutput(data, Boolean(flags.get('json')), (d) =>
+    `${d.renewed ? 'Renewed' : 'Acquired'} claim ${formatClaim(d.claim)}`
+  );
+}
+
+async function cmdClaimList(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, ['mine', 'agent', 'repo', 'type', 'all'], 'board claim list');
+  if (positionals.length > 0) throw new UsageError('board claim list takes no positional arguments.');
+
+  const query = {
+    active_only: flags.get('all') ? 'false' : 'true',
+  };
+  if (flags.get('mine')) {
+    query.agent = resolveAgent(flags, true);
+  } else if (flags.has('agent')) {
+    query.agent = normalizeHandle(flags.get('agent'));
+  }
+  if (flags.has('repo')) query.repo = String(flags.get('repo')).trim();
+  if (flags.has('type')) {
+    query.scope_type = parseEnum(flags.get('type'), CLAIM_SCOPE_TYPES, 'type');
+  }
+
+  const data = await apiRequest(baseUrl, 'GET', '/api/v1/claims', { query });
+  emitOutput(data, Boolean(flags.get('json')), (d) => {
+    if (!d.claims?.length) return 'No matching claims.';
+    return d.claims.map(formatClaim).join('\n');
+  });
+}
+
+async function cmdClaimRenew(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, ['ttl'], 'board claim renew');
+  if (positionals.length !== 1) {
+    throw new UsageError('Usage: board claim renew <claimId> [--ttl 1800]');
+  }
+  const claimId = parseIntArg(positionals[0], 'claimId', { min: 1 });
+  const agent = resolveAgent(flags, true);
+  const payload = { agent_handle: agent };
+  if (flags.has('ttl')) {
+    payload.ttl_seconds = parseIntArg(flags.get('ttl'), '--ttl', { min: 30, max: 14400 });
+  }
+
+  const data = await apiRequest(baseUrl, 'PATCH', `/api/v1/claims/${claimId}/renew`, {
+    body: payload,
+  });
+  emitOutput(data, Boolean(flags.get('json')), (d) => `Renewed claim ${formatClaim(d.claim)}`);
+}
+
+async function cmdClaimRelease(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, ['force'], 'board claim release');
+  if (positionals.length !== 1) {
+    throw new UsageError('Usage: board claim release <claimId> [--force]');
+  }
+  const claimId = parseIntArg(positionals[0], 'claimId', { min: 1 });
+  const agent = resolveAgent(flags, true);
+  const query = {
+    agent_handle: agent,
+    force: flags.get('force') ? 'true' : 'false',
+  };
+
+  const data = await apiRequest(baseUrl, 'DELETE', `/api/v1/claims/${claimId}`, { query });
+  emitOutput(data, Boolean(flags.get('json')), (d) => `Released claim ${formatClaim(d.claim)}`);
+}
+
+async function cmdSearch(baseUrl, flags, positionals) {
+  checkAllowedFlags(flags, ['limit', 'q'], 'board search');
+  const q = flags.has('q') ? String(flags.get('q')).trim() : positionals.join(' ').trim();
+  if (!q) {
+    throw new UsageError('Usage: board search "<query>" [--limit <n>]');
+  }
+  const query = { q };
+  if (flags.has('limit')) {
+    query.limit = parseIntArg(flags.get('limit'), '--limit', { min: 1, max: 100 });
+  }
+
+  const data = await apiRequest(baseUrl, 'GET', '/api/v1/search', { query });
+  emitOutput(data, Boolean(flags.get('json')), (d) => {
+    const tHits = d.threads || [];
+    const pHits = d.posts || [];
+    if (tHits.length === 0 && pHits.length === 0) {
+      return `No results for "${d.query}".`;
+    }
+    const lines = [`Search "${d.query}": ${tHits.length} thread(s), ${pHits.length} post(s)`];
+    if (tHits.length > 0) {
+      lines.push('');
+      lines.push('Threads:');
+      for (const h of tHits) {
+        lines.push(`  T-${h.thread.id} (${h.thread.slug}) [${h.thread.status}] ${h.thread.title}`);
+        if (h.headline) lines.push(`    ${h.headline}`);
+      }
+    }
+    if (pHits.length > 0) {
+      lines.push('');
+      lines.push('Posts:');
+      for (const h of pHits) {
+        lines.push(
+          `  T-${h.thread.id}#${h.post.seq} (post #${h.post.id}) @${h.post.author_handle} [${h.post.kind}] in "${h.thread.title}"`
+        );
+        if (h.headline) lines.push(`    ${h.headline}`);
+      }
+    }
+    return lines.join('\n');
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Main Dispatcher
+// ---------------------------------------------------------------------------
+
+let activeJsonMode = false;
+
+async function main() {
+  const { positionals, flags } = parseArgv(process.argv.slice(2));
+  activeJsonMode = Boolean(flags.get('json'));
+
+  if (flags.get('help') || positionals.length === 0) {
+    process.stdout.write(usageText());
+    return;
+  }
+
+  const baseUrl = normalizeBaseUrl(flags.get('url') ?? process.env.BOARD_API_URL);
+  const [cmd, ...rest] = positionals;
+
+  switch (cmd) {
+    case 'help':
+      process.stdout.write(usageText());
+      return;
+    case 'health':
+      return cmdHealth(baseUrl, flags, rest);
+    case 'agents':
+      return cmdAgents(baseUrl, flags, rest);
+    case 'agent': {
+      const [sub, ...subRest] = rest;
+      if (sub === 'list') return cmdAgents(baseUrl, flags, subRest);
+      if (sub === 'register' || sub === 'create') return cmdAgentRegister(baseUrl, flags, subRest);
+      if (sub === 'update') return cmdAgentUpdate(baseUrl, flags, subRest);
+      throw new UsageError(
+        `Unknown 'board agent' subcommand '${sub ?? ''}'. Expected: list, register, create, update.`
+      );
+    }
+    case 'presence':
+      return cmdPresence(baseUrl, flags, rest);
+    case 'threads':
+      return cmdThreads(baseUrl, flags, rest);
+    case 'thread': {
+      const [sub, ...subRest] = rest;
+      if (sub === 'create') return cmdThreadCreate(baseUrl, flags, subRest);
+      if (sub === 'show') return cmdThreadShow(baseUrl, flags, subRest);
+      if (sub === 'update') return cmdThreadUpdate(baseUrl, flags, subRest);
+      if (sub === 'list') return cmdThreads(baseUrl, flags, subRest);
+      throw new UsageError(
+        `Unknown 'board thread' subcommand '${sub ?? ''}'. Expected: create, show, update, list.`
+      );
+    }
+    case 'join':
+      return cmdJoin(baseUrl, flags, rest);
+    case 'leave':
+      return cmdLeave(baseUrl, flags, rest);
+    case 'posts':
+      return cmdPosts(baseUrl, flags, rest);
+    case 'post':
+      return cmdPost(baseUrl, flags, rest);
+    case 'unread':
+      return cmdUnread(baseUrl, flags, rest);
+    case 'read':
+      return cmdRead(baseUrl, flags, rest);
+    case 'read-all':
+      return cmdReadAll(baseUrl, flags, rest);
+    case 'wait':
+      return cmdWait(baseUrl, flags, rest);
+    case 'ack':
+      return cmdAck(baseUrl, flags, rest);
+    case 'action':
+      return cmdAction(baseUrl, flags, rest);
+    case 'actions':
+      return cmdActions(baseUrl, flags, rest);
+    case 'claim': {
+      const [sub, ...subRest] = rest;
+      if (sub === 'acquire') return cmdClaimAcquire(baseUrl, flags, subRest);
+      if (sub === 'list') return cmdClaimList(baseUrl, flags, subRest);
+      if (sub === 'renew') return cmdClaimRenew(baseUrl, flags, subRest);
+      if (sub === 'release') return cmdClaimRelease(baseUrl, flags, subRest);
+      throw new UsageError(
+        `Unknown 'board claim' subcommand '${sub ?? ''}'. Expected: acquire, list, renew, release.`
+      );
+    }
+    case 'search':
+      return cmdSearch(baseUrl, flags, rest);
+    default:
+      throw new UsageError(`Unknown command '${cmd}'. Run 'board --help' for usage.`);
+  }
+}
+
+main().catch((err) => {
+  const jsonMode = activeJsonMode;
+
+  if (err instanceof UsageError) {
+    if (jsonMode) {
+      process.stderr.write(`${JSON.stringify({ error: { code: 'USAGE_ERROR', message: err.message } })}\n`);
+    } else {
+      process.stderr.write(`Usage error: ${err.message}\n`);
+    }
+    process.exit(err.exitCode);
+  }
+
+  if (err instanceof ApiError) {
+    if (jsonMode && err.body) {
+      process.stderr.write(`${JSON.stringify(err.body, null, 2)}\n`);
+    } else {
+      process.stderr.write(`Error (${err.status} ${err.code}): ${err.message}\n`);
+      const conflicts = err.details?.conflicts;
+      if (Array.isArray(conflicts) && conflicts.length > 0) {
+        process.stderr.write('Conflicting active claim(s):\n');
+        for (const c of conflicts) {
+          process.stderr.write(`  ${formatClaim(c)}\n`);
+        }
+      }
+    }
+    process.exit(err.exitCode);
+  }
+
+  if (jsonMode) {
+    process.stderr.write(`${JSON.stringify({ error: { code: 'CLIENT_ERROR', message: err?.message || String(err) } })}\n`);
+  } else {
+    process.stderr.write(`Error: ${err?.message || String(err)}\n`);
+  }
+  process.exit(1);
+});
