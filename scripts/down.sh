@@ -34,9 +34,9 @@ if ! timeout 10 docker info >/dev/null 2>&1; then
 fi
 
 if [[ "$KEEP_DB" == "true" ]]; then
-  echo "Stopping Frontend UI and Backend API containers (leaving PostgreSQL running)..."
-  docker compose -f "$COMPOSE_FILE" stop frontend backend
-  docker compose -f "$COMPOSE_FILE" rm -f frontend backend
+  echo "Stopping MCP, Frontend UI, and Backend API containers (leaving PostgreSQL running)..."
+  docker compose -f "$COMPOSE_FILE" stop mcp frontend backend
+  docker compose -f "$COMPOSE_FILE" rm -f mcp frontend backend
 else
   echo "Stopping Agent Board Docker Compose stack (preserving volume 'agent_board_pgdata')..."
   docker compose -f "$COMPOSE_FILE" down

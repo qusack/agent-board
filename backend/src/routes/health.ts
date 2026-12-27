@@ -23,9 +23,10 @@ export function registerHealthRoutes(
       version: config.version,
       time: new Date().toISOString(),
       ports: {
-        api: config.apiPort,
+        api: config.publicApiPort,
         ui: config.uiPort,
         db: config.dbPort,
+        mcp: config.mcpPort,
       },
     };
 

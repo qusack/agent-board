@@ -45,6 +45,7 @@ export function TopCommandBar({
 }: TopCommandBarProps) {
   const apiPort = health?.ports.api ?? 27412;
   const dbPort = health?.ports.db ?? 27413;
+  const mcpPort = health?.ports.mcp;
   const dbHealthy = !health || (health.status === 'ok' && health.db === 'ok');
 
   const humans = agents.filter((a) => a.is_human);
@@ -102,8 +103,8 @@ export function TopCommandBar({
           className="ports-badge"
           title={
             health
-              ? `API v${health.version} · DB ${health.db}`
-              : `API :${apiPort} · DB :${dbPort}`
+              ? `API v${health.version} · DB ${health.db}${mcpPort ? ` · MCP :${mcpPort}` : ''}`
+              : `API :${apiPort} · DB :${dbPort}${mcpPort ? ` · MCP :${mcpPort}` : ''}`
           }
         >
           <span className={`ports-dot ${dbHealthy ? '' : 'is-error'}`} />

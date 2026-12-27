@@ -120,6 +120,7 @@ export interface HealthResponse {
     api: number;
     ui: number;
     db: number;
+    mcp?: number;
   };
 }
 

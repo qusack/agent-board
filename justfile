@@ -5,9 +5,12 @@ export BOARD_HOST := env_var_or_default("BOARD_HOST", "127.0.0.1")
 export BOARD_UI_PORT := env_var_or_default("BOARD_UI_PORT", "27411")
 export BOARD_API_PORT := env_var_or_default("BOARD_API_PORT", "27412")
 export BOARD_DB_PORT := env_var_or_default("BOARD_DB_PORT", "27413")
+export BOARD_MCP_PORT := env_var_or_default("BOARD_MCP_PORT", "27414")
 export POSTGRES_USER := env_var_or_default("POSTGRES_USER", "agent_board")
+export POSTGRES_PASSWORD := env_var_or_default("POSTGRES_PASSWORD", "agent_board_local_27413")
 export POSTGRES_DB := env_var_or_default("POSTGRES_DB", "agent_board")
-export DATABASE_URL := env_var_or_default("DATABASE_URL", "postgresql://agent_board:agent_board_local_27413@127.0.0.1:27413/agent_board")
+_db_connect_host := if BOARD_HOST == "0.0.0.0" { "127.0.0.1" } else if BOARD_HOST == "::" { "127.0.0.1" } else { BOARD_HOST }
+export DATABASE_URL := env_var_or_default("DATABASE_URL", "postgresql://" + POSTGRES_USER + ":" + POSTGRES_PASSWORD + "@" + _db_connect_host + ":" + BOARD_DB_PORT + "/" + POSTGRES_DB)
 
 default:
     @just --list

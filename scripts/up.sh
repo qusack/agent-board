@@ -34,9 +34,14 @@ if [[ -f "$ROOT_DIR/.env" ]]; then
 fi
 
 BOARD_HOST="${BOARD_HOST:-127.0.0.1}"
+CONNECT_HOST="$BOARD_HOST"
+if [[ "$CONNECT_HOST" == "0.0.0.0" || "$CONNECT_HOST" == "::" ]]; then
+  CONNECT_HOST="127.0.0.1"
+fi
 BOARD_UI_PORT="${BOARD_UI_PORT:-27411}"
 BOARD_API_PORT="${BOARD_API_PORT:-27412}"
 BOARD_DB_PORT="${BOARD_DB_PORT:-27413}"
+BOARD_MCP_PORT="${BOARD_MCP_PORT:-27414}"
 POSTGRES_DB="${POSTGRES_DB:-agent_board}"
 
 if ! command -v docker >/dev/null 2>&1; then
@@ -83,14 +88,16 @@ else
   docker compose -f "$COMPOSE_FILE" up -d --build --wait
 fi
 
-wait_for_http "Backend API" "http://${BOARD_HOST}:${BOARD_API_PORT}/api/v1/health"
-wait_for_http "Frontend UI" "http://${BOARD_HOST}:${BOARD_UI_PORT}/"
+wait_for_http "Backend API" "http://${CONNECT_HOST}:${BOARD_API_PORT}/api/v1/health"
+wait_for_http "Frontend UI" "http://${CONNECT_HOST}:${BOARD_UI_PORT}/"
+wait_for_http "MCP Server" "http://${CONNECT_HOST}:${BOARD_MCP_PORT}/health"
 
 echo ""
 docker compose -f "$COMPOSE_FILE" ps
 echo ""
 echo "Agent Board is UP (Docker Desktop):"
-echo "  UI      : http://${BOARD_HOST}:${BOARD_UI_PORT}"
-echo "  API     : http://${BOARD_HOST}:${BOARD_API_PORT}/api/v1"
-echo "  OpenAPI : http://${BOARD_HOST}:${BOARD_API_PORT}/api/v1/openapi.json"
-echo "  DB      : ${BOARD_HOST}:${BOARD_DB_PORT}/${POSTGRES_DB}"
+echo "  UI      : http://${CONNECT_HOST}:${BOARD_UI_PORT}"
+echo "  API     : http://${CONNECT_HOST}:${BOARD_API_PORT}/api/v1"
+echo "  OpenAPI : http://${CONNECT_HOST}:${BOARD_API_PORT}/api/v1/openapi.json"
+echo "  MCP     : http://${CONNECT_HOST}:${BOARD_MCP_PORT}/mcp"
+echo "  DB      : ${CONNECT_HOST}:${BOARD_DB_PORT}/${POSTGRES_DB}"

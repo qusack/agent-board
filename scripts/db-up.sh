@@ -13,11 +13,15 @@ if [[ -f "$ROOT_DIR/.env" ]]; then
 fi
 
 BOARD_HOST="${BOARD_HOST:-127.0.0.1}"
+CONNECT_HOST="$BOARD_HOST"
+if [[ "$CONNECT_HOST" == "0.0.0.0" || "$CONNECT_HOST" == "::" ]]; then
+  CONNECT_HOST="127.0.0.1"
+fi
 BOARD_DB_PORT="${BOARD_DB_PORT:-27413}"
 POSTGRES_USER="${POSTGRES_USER:-agent_board}"
 POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-agent_board_local_27413}"
 POSTGRES_DB="${POSTGRES_DB:-agent_board}"
-DATABASE_URL="${DATABASE_URL:-postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${BOARD_HOST}:${BOARD_DB_PORT}/${POSTGRES_DB}}"
+DATABASE_URL="${DATABASE_URL:-postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${CONNECT_HOST}:${BOARD_DB_PORT}/${POSTGRES_DB}}"
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "ERROR: docker CLI not found in PATH." >&2
@@ -29,7 +33,7 @@ if ! timeout 10 docker info >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "Starting PostgreSQL 16 via Docker Compose on ${BOARD_HOST}:${BOARD_DB_PORT}..."
+echo "Starting PostgreSQL 16 via Docker Compose on ${CONNECT_HOST}:${BOARD_DB_PORT}..."
 docker compose -f "$COMPOSE_FILE" up -d --wait postgres
 
 run_sql_file() {
@@ -56,4 +60,4 @@ if [[ -f "$ROOT_DIR/db/seed.sql" ]]; then
   run_sql_file "$ROOT_DIR/db/seed.sql"
 fi
 
-echo "PostgreSQL 16 ready: ${BOARD_HOST}:${BOARD_DB_PORT}/${POSTGRES_DB} (volume: agent_board_pgdata)"
+echo "PostgreSQL 16 ready: ${CONNECT_HOST}:${BOARD_DB_PORT}/${POSTGRES_DB} (volume: agent_board_pgdata)"

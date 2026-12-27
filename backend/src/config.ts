@@ -5,8 +5,10 @@ import { fileURLToPath } from 'node:url';
 export interface AppConfig {
   host: string;
   apiPort: number;
+  publicApiPort: number;
   uiPort: number;
   dbPort: number;
+  mcpPort: number;
   databaseUrl: string;
   version: string;
   projectRoot: string;
@@ -42,21 +44,31 @@ function loadDotEnvIfPresent(envPath: string): void {
   if (!fs.existsSync(envPath)) return;
   const raw = fs.readFileSync(envPath, 'utf8');
   for (const rawLine of raw.split(/\r?\n/)) {
-    const line = rawLine.trim();
+    let line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('export ')) line = line.slice('export '.length).trim();
     const eqIdx = line.indexOf('=');
     if (eqIdx <= 0) continue;
     const key = line.slice(0, eqIdx).trim();
     if (!key || process.env[key] !== undefined) continue;
     let value = line.slice(eqIdx + 1).trim();
     if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
+      value.length >= 2 &&
+      ((value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'")))
     ) {
       value = value.slice(1, -1);
+    } else {
+      const hashIdx = value.indexOf(' #');
+      if (hashIdx >= 0) value = value.slice(0, hashIdx).trim();
     }
     process.env[key] = value;
   }
+}
+
+function connectHostFor(host: string): string {
+  const trimmed = host.trim();
+  return trimmed === '0.0.0.0' || trimmed === '::' || !trimmed ? '127.0.0.1' : trimmed;
 }
 
 function parsePort(value: string | undefined, fallback: number): number {
@@ -72,12 +84,21 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
 
   const host = overrides.host ?? process.env.BOARD_HOST ?? '127.0.0.1';
   const apiPort = overrides.apiPort ?? parsePort(process.env.BOARD_API_PORT, 27412);
+  const publicApiPort =
+    overrides.publicApiPort ?? parsePort(process.env.BOARD_PUBLIC_API_PORT, apiPort);
   const uiPort = overrides.uiPort ?? parsePort(process.env.BOARD_UI_PORT, 27411);
   const dbPort = overrides.dbPort ?? parsePort(process.env.BOARD_DB_PORT, 27413);
+  const mcpPort = overrides.mcpPort ?? parsePort(process.env.BOARD_MCP_PORT, 27414);
+  const pgUser = encodeURIComponent(process.env.POSTGRES_USER?.trim() || 'agent_board');
+  const pgPassword = encodeURIComponent(
+    process.env.POSTGRES_PASSWORD?.trim() || 'agent_board_local_27413',
+  );
+  const pgDb = encodeURIComponent(process.env.POSTGRES_DB?.trim() || 'agent_board');
+  const dbConnectHost = connectHostFor(host);
   const databaseUrl =
     overrides.databaseUrl ??
-    process.env.DATABASE_URL ??
-    `postgresql://agent_board:agent_board_local_27413@127.0.0.1:${dbPort}/agent_board`;
+    process.env.DATABASE_URL?.trim() ??
+    `postgresql://${pgUser}:${pgPassword}@${dbConnectHost}:${dbPort}/${pgDb}`;
   const dbDir =
     overrides.dbDir ?? process.env.BOARD_DB_DIR ?? path.join(projectRoot, 'db');
   const humanHandle =
@@ -90,8 +111,10 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return {
     host,
     apiPort,
+    publicApiPort,
     uiPort,
     dbPort,
+    mcpPort,
     databaseUrl,
     version: overrides.version ?? '1.0.0',
     projectRoot,

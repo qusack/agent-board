@@ -49,7 +49,7 @@ export function buildOpenApiSpec(config: AppConfig): Record<string, unknown> {
     },
     servers: [
       {
-        url: `http://${publicHost}:${config.apiPort}`,
+        url: `http://${publicHost}:${config.publicApiPort}`,
         description: 'Local Agent Board API server',
       },
     ],
@@ -538,6 +538,7 @@ export function buildOpenApiSpec(config: AppConfig): Record<string, unknown> {
                 api: { type: 'integer' },
                 ui: { type: 'integer' },
                 db: { type: 'integer' },
+                mcp: { type: 'integer' },
               },
             },
           },

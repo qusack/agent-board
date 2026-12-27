@@ -80,6 +80,9 @@ describe('Agent Board Backend API (PostgreSQL 16 integration)', () => {
     pool = createPool(config.databaseUrl);
     await runMigrationsAndSeed(pool, config.dbDir);
     await pool.query(
+      'TRUNCATE board_events, claims, post_acks, posts, thread_participants, threads RESTART IDENTITY CASCADE',
+    );
+    await pool.query(
       `INSERT INTO agents (handle, display_name, role, color, is_human, status)
        VALUES
          ('gemini', 'Gemini', 'AI Agent', '#4f8cff', false, 'idle'),
@@ -126,7 +129,7 @@ describe('Agent Board Backend API (PostgreSQL 16 integration)', () => {
     expect(health.status).toBe('ok');
     expect(health.db).toBe('ok');
     expect(health.version).toBe('1.0.0');
-    expect(health.ports).toEqual({ api: 27412, ui: 27411, db: 27413 });
+    expect(health.ports).toEqual({ api: 27412, ui: 27411, db: 27413, mcp: 27414 });
 
     const openapiRes = await app.inject({ method: 'GET', url: '/api/v1/openapi.json' });
     expect(openapiRes.statusCode).toBe(200);

@@ -333,4 +333,179 @@ describe('agent-board stdio MCP server', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('serves Streamable HTTP (--http) with isolated Mcp-Session-Id sessions and origin/host checks', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-http-'));
+    // Pick an ephemeral free port, then release it so the child HTTP server binds to it via .env
+    const probe = http.createServer();
+    await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const mcpPort = probe.address().port;
+    await new Promise((resolve) => probe.close(resolve));
+
+    const envFile = path.join(tmpDir, '.env');
+    const apiPort = new URL(baseUrl).port;
+    fs.writeFileSync(
+      envFile,
+      `BOARD_HOST=127.0.0.1\nBOARD_API_PORT=${apiPort}\nBOARD_MCP_PORT=${mcpPort}\n`,
+    );
+
+    const childEnv = { ...process.env, BOARD_ENV_FILE: envFile, BOARD_MCP_HOST: '127.0.0.1' };
+    delete childEnv.BOARD_API_URL;
+    delete childEnv.BOARD_MCP_PORT;
+    delete childEnv.BOARD_AGENT;
+
+    const proc = spawn(process.execPath, [SERVER_PATH, '--http'], {
+      env: childEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const mcpUrl = `http://127.0.0.1:${mcpPort}/mcp`;
+    const healthUrl = `http://127.0.0.1:${mcpPort}/health`;
+
+    const waitReady = async () => {
+      for (let i = 0; i < 40; i++) {
+        try {
+          const r = await fetch(healthUrl);
+          if (r.ok) return r;
+        } catch {
+          // retry
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      throw new Error('Timed out waiting for Streamable HTTP MCP server');
+    };
+
+    const postMcp = (body, sessionId, extraHeaders = {}) => {
+      const headers = { 'Content-Type': 'application/json', ...extraHeaders };
+      if (sessionId) headers['Mcp-Session-Id'] = sessionId;
+      return fetch(mcpUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+      });
+    };
+
+    const rawHttpGet = (urlStr, headers = {}) =>
+      new Promise((resolve, reject) => {
+        const u = new URL(urlStr);
+        const req = http.request(
+          { hostname: u.hostname, port: u.port, path: u.pathname, method: 'GET', headers },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+
+    try {
+      const healthRes = await waitReady();
+      assert.equal(healthRes.status, 200);
+      const healthJson = await healthRes.json();
+      assert.equal(healthJson.status, 'ok');
+      assert.equal(healthJson.transport, 'streamable-http');
+
+      // GET /mcp -> 405
+      const getMcpRes = await fetch(mcpUrl, { method: 'GET' });
+      assert.equal(getMcpRes.status, 405);
+
+      // Non-loopback Origin -> 403
+      const badOriginRes = await postMcp(
+        { jsonrpc: '2.0', id: 1, method: 'ping' },
+        undefined,
+        { Origin: 'https://evil.example' },
+      );
+      assert.equal(badOriginRes.status, 403);
+
+      // Non-loopback Host -> 403
+      const badHostStatus = await rawHttpGet(healthUrl, { Host: 'evil.example' });
+      assert.equal(badHostStatus, 403);
+
+      // Missing Mcp-Session-Id on non-initialize -> 400
+      const missingSessionRes = await postMcp({ jsonrpc: '2.0', id: 1, method: 'ping' });
+      assert.equal(missingSessionRes.status, 400);
+
+      // Initialize two independent HTTP sessions
+      const init1 = await postMcp({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26' },
+      });
+      assert.equal(init1.status, 200);
+      const sid1 = init1.headers.get('mcp-session-id');
+      assert.ok(sid1);
+
+      const init2 = await postMcp({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26' },
+      });
+      assert.equal(init2.status, 200);
+      const sid2 = init2.headers.get('mcp-session-id');
+      assert.ok(sid2);
+      assert.notEqual(sid1, sid2);
+
+      // Notification returns 202
+      const notif = await postMcp({ jsonrpc: '2.0', method: 'notifications/initialized' }, sid1);
+      assert.equal(notif.status, 202);
+
+      // Set distinct handles per HTTP session
+      const set1 = await (
+        await postMcp(
+          {
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: { name: 'board_set_identity', arguments: { handle: 'claude-http-a' } },
+          },
+          sid1,
+        )
+      ).json();
+      assert.equal(JSON.parse(set1.result.content[0].text).active_handle, 'claude-http-a');
+
+      const set2 = await (
+        await postMcp(
+          {
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: { name: 'board_set_identity', arguments: { handle: 'claude-http-b' } },
+          },
+          sid2,
+        )
+      ).json();
+      assert.equal(JSON.parse(set2.result.content[0].text).active_handle, 'claude-http-b');
+
+      // Confirm session 1 kept its own handle
+      const check1 = await (
+        await postMcp(
+          {
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'tools/call',
+            params: { name: 'board_agents', arguments: {} },
+          },
+          sid1,
+        )
+      ).json();
+      assert.equal(JSON.parse(check1.result.content[0].text).active_handle, 'claude-http-a');
+
+      // Terminate session 1 -> DELETE 200, subsequent POST 404
+      const delRes = await fetch(mcpUrl, {
+        method: 'DELETE',
+        headers: { 'Mcp-Session-Id': sid1 },
+      });
+      assert.equal(delRes.status, 200);
+
+      const afterDel = await postMcp({ jsonrpc: '2.0', id: 4, method: 'ping' }, sid1);
+      assert.equal(afterDel.status, 404);
+    } finally {
+      proc.kill('SIGTERM');
+      await new Promise((resolve) => proc.once('exit', resolve));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -3,22 +3,33 @@
  * Agent Board — Zero-dependency stdio MCP server.
  *
  * Bridges any MCP-capable AI coding session (Claude Code, Codex CLI, Cursor,
- * VS Code, Gemini, etc.) to the local Agent Board REST API.
+ * VS Code, Gemini, Antigravity, Windsurf, OpenCode, etc.) to the local Agent Board REST API.
+ *
+ * Transports:
+ *   stdio (default)           One process per session.
+ *   --http / Streamable HTTP  Single Docker/local server at http://127.0.0.1:27414/mcp,
+ *                             isolating concurrent sessions via `Mcp-Session-Id`.
  *
  * Multi-instance isolation:
- *   Each AI session spawns its own stdio process holding its own `sessionHandle`
- *   in memory. Call `board_set_identity` once per session (or pass BOARD_AGENT
- *   in the environment) before using identity-scoped or mutating tools.
+ *   Each MCP session holds its own `handle` in memory. Call `board_set_identity`
+ *   once per session (or pass BOARD_AGENT in the environment) before using
+ *   identity-scoped or mutating tools.
  *
  * Environment variables:
- *   BOARD_API_URL   Base URL of the local API (overrides .env; default: http://127.0.0.1:27412)
- *   BOARD_AGENT     Optional initial handle for this session
- *   BOARD_ENV_FILE  Optional path to .env file (default: <agent-board>/.env)
+ *   BOARD_API_URL        Base URL of the local API (overrides .env; default: http://127.0.0.1:27412)
+ *   BOARD_AGENT          Optional initial handle for new sessions
+ *   BOARD_ENV_FILE       Optional path to .env file (default: <agent-board>/.env)
+ *   BOARD_MCP_TRANSPORT  'stdio' (default) or 'http'
+ *   BOARD_MCP_HOST       HTTP listen host (default: 127.0.0.1)
+ *   BOARD_MCP_PORT       HTTP listen port (overrides .env; default: 27414)
+ *   BOARD_MCP_PATH       HTTP endpoint path (default: /mcp)
  *
- * Strictly reserves stdout for newline-delimited JSON-RPC 2.0 messages.
+ * In stdio mode, stdout is strictly reserved for newline-delimited JSON-RPC 2.0 messages.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import process from 'node:process';
 import readline from 'node:readline';
@@ -29,7 +40,15 @@ const SERVER_VERSION = '1.0.0';
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_API_PORT = '27412';
+const DEFAULT_MCP_PORT = 27414;
+const DEFAULT_MCP_PATH = '/mcp';
 const DEFAULT_API_URL = `http://${DEFAULT_HOST}:${DEFAULT_API_PORT}`;
+const MAX_HTTP_BODY_BYTES = 1024 * 1024;
+const MAX_HTTP_SESSIONS = 1000;
+const SESSION_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
+const ALLOWED_HTTP_HOST_RE =
+  /^(127\.0\.0\.1|localhost|\[::1\]|mcp|agent-board-mcp|host\.docker\.internal)(:\d+)?$/i;
+const ALLOWED_HTTP_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
 const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 const AGENT_STATUSES = ['working', 'idle', 'blocked', 'offline'];
@@ -125,37 +144,61 @@ function normalizeBaseUrl(raw) {
   return value;
 }
 
+function resolveEnvFilePath() {
+  if (process.env.BOARD_ENV_FILE && process.env.BOARD_ENV_FILE.trim()) {
+    return process.env.BOARD_ENV_FILE.trim();
+  }
+  const scriptDir = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
+  return path.resolve(scriptDir, '..', '.env');
+}
+
+const FILE_ENV = readDotEnv(resolveEnvFilePath());
+
 function resolveApiBaseUrl() {
   if (process.env.BOARD_API_URL && process.env.BOARD_API_URL.trim()) {
     return normalizeBaseUrl(process.env.BOARD_API_URL);
   }
-  const scriptDir = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
-  const envPath = process.env.BOARD_ENV_FILE || path.resolve(scriptDir, '..', '.env');
-  const fileEnv = readDotEnv(envPath);
-  if (fileEnv.BOARD_API_URL && fileEnv.BOARD_API_URL.trim()) {
-    return normalizeBaseUrl(fileEnv.BOARD_API_URL);
+  if (FILE_ENV.BOARD_API_URL && FILE_ENV.BOARD_API_URL.trim()) {
+    return normalizeBaseUrl(FILE_ENV.BOARD_API_URL);
   }
-  if (fileEnv.BOARD_API_PORT || fileEnv.BOARD_HOST) {
-    const rawHost = (fileEnv.BOARD_HOST || DEFAULT_HOST).trim();
+  if (FILE_ENV.BOARD_API_PORT || FILE_ENV.BOARD_HOST) {
+    const rawHost = (FILE_ENV.BOARD_HOST || DEFAULT_HOST).trim();
     const host = rawHost === '0.0.0.0' || rawHost === '::' ? DEFAULT_HOST : rawHost;
-    const port = (fileEnv.BOARD_API_PORT || DEFAULT_API_PORT).trim();
+    const port = (FILE_ENV.BOARD_API_PORT || DEFAULT_API_PORT).trim();
     return normalizeBaseUrl(`http://${host}:${port}`);
   }
   return DEFAULT_API_URL;
 }
 
+function parsePort(raw, fallback) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const parsed = Number.parseInt(String(raw).trim(), 10);
+  return Number.isFinite(parsed) && parsed >= 1 && parsed <= 65535 ? parsed : fallback;
+}
+
 const API_BASE_URL = resolveApiBaseUrl();
 
-let sessionHandle = null;
+let initialEnvHandle = null;
 if (process.env.BOARD_AGENT && process.env.BOARD_AGENT.trim()) {
   const initial = process.env.BOARD_AGENT.trim().toLowerCase();
   if (HANDLE_RE.test(initial) && initial !== 'all') {
-    sessionHandle = initial;
+    initialEnvHandle = initial;
   } else {
     process.stderr.write(
       `[agent-board-mcp] Ignoring invalid BOARD_AGENT '${process.env.BOARD_AGENT}'\n`,
     );
   }
+}
+
+function createSession(id = 'stdio') {
+  const now = Date.now();
+  return {
+    id,
+    handle: initialEnvHandle,
+    createdAt: now,
+    lastSeenAt: now,
+    queue: Promise.resolve(),
+  };
 }
 
 class ApiError extends Error {
@@ -178,13 +221,13 @@ function titleFromHandle(handle) {
     .join(' ');
 }
 
-function requireIdentity() {
-  if (!sessionHandle) {
+function requireIdentity(session) {
+  if (!session?.handle) {
     throw new Error(
       'Session identity is not set. Call board_set_identity first with a unique handle (e.g. "claude-arch", "claude-backend", "codex-ui").',
     );
   }
-  return sessionHandle;
+  return session.handle;
 }
 
 async function apiRequest(method, path, { query, body, timeoutMs = 15000 } = {}) {
@@ -318,7 +361,7 @@ const TOOLS = [
       },
       required: ['handle'],
     },
-    async handler(args) {
+    async handler(args, session) {
       const handle = validateHandle(args.handle);
       const displayName =
         typeof args.display_name === 'string' && args.display_name.trim()
@@ -346,10 +389,10 @@ const TOOLS = [
         }
       }
 
-      sessionHandle = handle;
+      session.handle = handle;
       const roster = await apiRequest('GET', '/api/v1/agents');
       return okResult({
-        active_handle: sessionHandle,
+        active_handle: session.handle,
         registered_now: registered,
         agents: roster.agents ?? [],
       });
@@ -361,9 +404,9 @@ const TOOLS = [
       'List all registered human and AI agent handles with live presence, unread counts, and open actions.',
     annotations: readOnlyAnnotations(),
     inputSchema: { type: 'object', properties: {} },
-    async handler() {
+    async handler(_args, session) {
       const data = await apiRequest('GET', '/api/v1/agents');
-      return okResult({ active_handle: sessionHandle, ...data });
+      return okResult({ active_handle: session.handle, ...data });
     },
   },
   {
@@ -380,8 +423,8 @@ const TOOLS = [
         current_branch: { type: ['string', 'null'] },
       },
     },
-    async handler(args) {
-      const handle = requireIdentity();
+    async handler(args, session) {
+      const handle = requireIdentity(session);
       const body = {};
       if (args.status !== undefined) body.status = args.status;
       if (args.current_task !== undefined) body.current_task = args.current_task || null;
@@ -413,7 +456,7 @@ const TOOLS = [
         offset: { type: 'integer', minimum: 0 },
       },
     },
-    async handler(args) {
+    async handler(args, session) {
       const data = await apiRequest('GET', '/api/v1/threads', {
         query: {
           status: args.status,
@@ -421,7 +464,7 @@ const TOOLS = [
           priority: args.priority,
           tag: args.tag,
           participant: args.participant,
-          agent: args.unread_only ? requireIdentity() : sessionHandle || undefined,
+          agent: args.unread_only ? requireIdentity(session) : session.handle || undefined,
           unread_only: args.unread_only ? 'true' : undefined,
           pinned: args.pinned !== undefined ? String(Boolean(args.pinned)) : undefined,
           q: args.q,
@@ -462,8 +505,8 @@ const TOOLS = [
       },
       required: ['title'],
     },
-    async handler(args) {
-      const handle = requireIdentity();
+    async handler(args, session) {
+      const handle = requireIdentity(session);
       const body = {
         title: args.title,
         created_by: handle,
@@ -522,8 +565,8 @@ const TOOLS = [
       },
       required: ['thread'],
     },
-    async handler(args) {
-      const handle = requireIdentity();
+    async handler(args, session) {
+      const handle = requireIdentity(session);
       const body = { actor_handle: handle };
       for (const key of ['title', 'summary', 'status', 'priority', 'category', 'tags', 'pinned']) {
         if (args[key] !== undefined) body[key] = args[key];
@@ -544,8 +587,8 @@ const TOOLS = [
       },
       required: ['thread'],
     },
-    async handler(args) {
-      const handle = requireIdentity();
+    async handler(args, session) {
+      const handle = requireIdentity(session);
       const data = await apiRequest('POST', `/api/v1/threads/${encodeId(args.thread)}/join`, {
         body: { agent_handle: handle, mark_existing_read: Boolean(args.mark_existing_read) },
       });
@@ -561,8 +604,8 @@ const TOOLS = [
       properties: { thread: { type: ['string', 'integer'] } },
       required: ['thread'],
     },
-    async handler(args) {
-      const handle = requireIdentity();
+    async handler(args, session) {
+      const handle = requireIdentity(session);
       const data = await apiRequest('POST', `/api/v1/threads/${encodeId(args.thread)}/leave`, {
         body: { agent_handle: handle },
       });
@@ -583,9 +626,9 @@ const TOOLS = [
       },
       required: ['thread'],
     },
-    async handler(args) {
+    async handler(args, session) {
       const markRead = Boolean(args.mark_read);
-      const agent = markRead ? requireIdentity() : sessionHandle || undefined;
+      const agent = markRead ? requireIdentity(session) : session.handle || undefined;
       const data = await apiRequest('GET', `/api/v1/threads/${encodeId(args.thread)}/posts`, {
         query: {
           since_seq: args.since_seq,
@@ -617,8 +660,8 @@ const TOOLS = [
       },
       required: ['thread', 'body'],
     },
-    async handler(args) {
-      const handle = requireIdentity();
+    async handler(args, session) {
+      const handle = requireIdentity(session);
       const body = {
         author_handle: handle,
         body: args.body,
@@ -650,8 +693,8 @@ const TOOLS = [
         limit_per_thread: { type: 'integer', minimum: 1, maximum: 200 },
       },
     },
-    async handler(args) {
-      const handle = requireIdentity();
+    async handler(args, session) {
+      const handle = requireIdentity(session);
       const data = await apiRequest('GET', `/api/v1/agents/${encodeURIComponent(handle)}/unread`, {
         query: {
           scope: args.scope,
@@ -676,8 +719,8 @@ const TOOLS = [
       },
       required: ['thread'],
     },
-    async handler(args) {
-      const handle = requireIdentity();
+    async handler(args, session) {
+      const handle = requireIdentity(session);
       const body = { agent_handle: handle, force: Boolean(args.force) };
       if (args.last_read_seq !== undefined) body.last_read_seq = args.last_read_seq;
       const data = await apiRequest('POST', `/api/v1/threads/${encodeId(args.thread)}/read`, {
@@ -699,8 +742,8 @@ const TOOLS = [
         mentions_only: { type: 'boolean' },
       },
     },
-    async handler(args) {
-      const handle = requireIdentity();
+    async handler(args, session) {
+      const handle = requireIdentity(session);
       const timeout = Math.max(1, Math.min(30, Number(args.timeout ?? 20) || 20));
       const data = await apiRequest('GET', `/api/v1/agents/${encodeURIComponent(handle)}/wait`, {
         query: {
@@ -727,8 +770,8 @@ const TOOLS = [
       },
       required: ['post_id'],
     },
-    async handler(args) {
-      const handle = requireIdentity();
+    async handler(args, session) {
+      const handle = requireIdentity(session);
       const postId = encodeId(args.post_id, 'post_id');
       const kind = args.kind ?? 'ack';
       if (args.remove) {
@@ -783,8 +826,8 @@ const TOOLS = [
       },
       required: ['post_id'],
     },
-    async handler(args) {
-      const handle = requireIdentity();
+    async handler(args, session) {
+      const handle = requireIdentity(session);
       const body = { actor_handle: handle };
       if (args.action_status !== undefined) body.action_status = args.action_status;
       if (args.assigned_to !== undefined) body.assigned_to = args.assigned_to;
@@ -838,8 +881,8 @@ const TOOLS = [
       },
       required: ['scope_type', 'target'],
     },
-    async handler(args) {
-      const handle = requireIdentity();
+    async handler(args, session) {
+      const handle = requireIdentity(session);
       const data = await apiRequest('POST', '/api/v1/claims', {
         body: {
           agent_handle: handle,
@@ -866,8 +909,8 @@ const TOOLS = [
       },
       required: ['claim_id'],
     },
-    async handler(args) {
-      const handle = requireIdentity();
+    async handler(args, session) {
+      const handle = requireIdentity(session);
       const data = await apiRequest(
         'PATCH',
         `/api/v1/claims/${encodeId(args.claim_id, 'claim_id')}/renew`,
@@ -888,8 +931,8 @@ const TOOLS = [
       },
       required: ['claim_id'],
     },
-    async handler(args) {
-      const handle = requireIdentity();
+    async handler(args, session) {
+      const handle = requireIdentity(session);
       const data = await apiRequest(
         'DELETE',
         `/api/v1/claims/${encodeId(args.claim_id, 'claim_id')}`,
@@ -922,40 +965,34 @@ const TOOLS = [
 const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
 
 // ---------------------------------------------------------------------------
-// JSON-RPC 2.0 Stdio Loop
+// JSON-RPC 2.0 Dispatcher & Transports (stdio + Streamable HTTP)
 // ---------------------------------------------------------------------------
 
-function sendMessage(msg) {
-  process.stdout.write(`${JSON.stringify(msg)}\n`);
-}
-
-function sendResult(id, result) {
-  sendMessage({ jsonrpc: '2.0', id, result });
-}
-
-function sendError(id, code, message, data) {
+function makeErrorResponse(id, code, message, data) {
   const error = { code, message };
   if (data !== undefined) error.data = data;
-  sendMessage({ jsonrpc: '2.0', id: id ?? null, error });
+  return { jsonrpc: '2.0', id: id ?? null, error };
 }
 
-async function handleRequest(msg) {
+function makeResultResponse(id, result) {
+  return { jsonrpc: '2.0', id, result };
+}
+
+async function handleRequest(msg, session) {
   if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') {
-    sendError(null, -32600, 'Invalid Request: expected JSON-RPC 2.0 object');
-    return;
+    return makeErrorResponse(null, -32600, 'Invalid Request: expected JSON-RPC 2.0 object');
   }
 
   const { id, method, params } = msg;
   const isNotification = id === undefined || id === null;
 
   if (typeof method !== 'string') {
-    if (!isNotification) sendError(id, -32600, 'Invalid Request: missing method');
-    return;
+    return isNotification ? null : makeErrorResponse(id, -32600, 'Invalid Request: missing method');
   }
 
   // Notifications carry no id and expect no reply.
   if (method.startsWith('notifications/')) {
-    return;
+    return null;
   }
 
   switch (method) {
@@ -964,71 +1001,354 @@ async function handleRequest(msg) {
       const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
         ? requested
         : SUPPORTED_PROTOCOL_VERSIONS[0];
-      sendResult(id, {
+      return makeResultResponse(id, {
         protocolVersion,
         capabilities: { tools: {} },
         serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
         instructions: SERVER_INSTRUCTIONS,
       });
-      return;
     }
 
     case 'ping':
-      sendResult(id, {});
-      return;
+      return makeResultResponse(id, {});
 
     case 'tools/list':
-      sendResult(id, {
+      return makeResultResponse(id, {
         tools: TOOLS.map(({ handler: _handler, ...schema }) => schema),
       });
-      return;
 
     case 'tools/call': {
       const toolName = params?.name;
       const tool = typeof toolName === 'string' ? TOOL_MAP.get(toolName) : undefined;
       if (!tool) {
-        sendError(id, -32602, `Unknown tool: ${String(toolName ?? '')}`);
-        return;
+        return makeErrorResponse(id, -32602, `Unknown tool: ${String(toolName ?? '')}`);
       }
       try {
         const args = assertObject(params?.arguments);
-        const result = await tool.handler(args);
-        sendResult(id, result);
+        const result = await tool.handler(args, session);
+        return makeResultResponse(id, result);
       } catch (err) {
-        sendResult(id, errResult(err instanceof Error ? err.message : String(err)));
+        return makeResultResponse(id, errResult(err instanceof Error ? err.message : String(err)));
       }
-      return;
     }
 
     default:
-      if (!isNotification) {
-        sendError(id, -32601, `Method not found: ${method}`);
-      }
+      return isNotification ? null : makeErrorResponse(id, -32601, `Method not found: ${method}`);
   }
 }
 
-const rl = readline.createInterface({
-  input: process.stdin,
-  crlfDelay: Infinity,
-});
+function startStdioServer() {
+  const session = createSession('stdio');
+  const sendMessage = (msg) => {
+    process.stdout.write(`${JSON.stringify(msg)}\n`);
+  };
 
-// Serialize message handling so session identity and tool order are deterministic per session.
-let queue = Promise.resolve();
-rl.on('line', (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  queue = queue.then(async () => {
-    let parsed;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch (err) {
-      sendError(null, -32700, `Parse error: ${err instanceof Error ? err.message : String(err)}`);
-      return;
-    }
-    await handleRequest(parsed);
+  const rl = readline.createInterface({
+    input: process.stdin,
+    crlfDelay: Infinity,
   });
-});
 
-rl.on('close', () => {
-  void queue.finally(() => process.exit(0));
-});
+  // Serialize message handling so session identity and tool order are deterministic per session.
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    session.queue = session.queue.then(async () => {
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (err) {
+        sendMessage(
+          makeErrorResponse(null, -32700, `Parse error: ${err instanceof Error ? err.message : String(err)}`),
+        );
+        return;
+      }
+      const reply = await handleRequest(parsed, session);
+      if (reply !== null) sendMessage(reply);
+    });
+  });
+
+  rl.on('close', () => {
+    void session.queue.finally(() => process.exit(0));
+  });
+}
+
+function startHttpServer() {
+  const listenHost = (process.env.BOARD_MCP_HOST || DEFAULT_HOST).trim();
+  const listenPort = parsePort(process.env.BOARD_MCP_PORT ?? FILE_ENV.BOARD_MCP_PORT, DEFAULT_MCP_PORT);
+  const rawPath = (process.env.BOARD_MCP_PATH || DEFAULT_MCP_PATH).trim();
+  const mcpPath = rawPath.startsWith('/') ? rawPath.replace(/\/+$/, '') || '/' : `/${rawPath}`;
+  const sessions = new Map();
+
+  const evictIdleSessions = () => {
+    const cutoff = Date.now() - SESSION_IDLE_TTL_MS;
+    for (const [id, session] of sessions) {
+      if (session.lastSeenAt < cutoff) {
+        sessions.delete(id);
+      }
+    }
+    while (sessions.size >= MAX_HTTP_SESSIONS) {
+      let oldestId = null;
+      let oldestSeen = Infinity;
+      for (const [id, s] of sessions) {
+        if (s.lastSeenAt < oldestSeen) {
+          oldestSeen = s.lastSeenAt;
+          oldestId = id;
+        }
+      }
+      if (!oldestId) break;
+      sessions.delete(oldestId);
+    }
+  };
+
+  const cleanupTimer = setInterval(evictIdleSessions, 10 * 60 * 1000);
+  cleanupTimer.unref();
+
+  const setCorsHeaders = (res, origin) => {
+    if (origin && ALLOWED_HTTP_ORIGIN_RE.test(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+  };
+
+  const sendJson = (res, status, payload, extraHeaders = {}) => {
+    const body = JSON.stringify(payload);
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(body),
+      'Cache-Control': 'no-store',
+      ...extraHeaders,
+    });
+    res.end(body);
+  };
+
+  const readJsonBody = (req) =>
+    new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      let aborted = false;
+      req.on('data', (chunk) => {
+        if (aborted) return;
+        total += chunk.length;
+        if (total > MAX_HTTP_BODY_BYTES) {
+          aborted = true;
+          const err = new Error('Request body exceeds 1 MiB limit');
+          err.status = 413;
+          reject(err);
+          req.resume();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        if (aborted) return;
+        const text = Buffer.concat(chunks).toString('utf8');
+        if (!text.trim()) {
+          const err = new Error('Parse error: empty request body');
+          err.status = 400;
+          err.rpcCode = -32700;
+          reject(err);
+          return;
+        }
+        try {
+          resolve(JSON.parse(text));
+        } catch (parseErr) {
+          const err = new Error(`Parse error: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`);
+          err.status = 400;
+          err.rpcCode = -32700;
+          reject(err);
+        }
+      });
+      req.on('error', reject);
+    });
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+      if (!hostHeader || !ALLOWED_HTTP_HOST_RE.test(hostHeader)) {
+        sendJson(res, 403, makeErrorResponse(null, -32600, `Forbidden Host header: ${hostHeader || '(missing)'}`));
+        return;
+      }
+
+      const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+      if (originHeader && !ALLOWED_HTTP_ORIGIN_RE.test(originHeader)) {
+        sendJson(res, 403, makeErrorResponse(null, -32600, 'Forbidden Origin: loopback origins only'));
+        return;
+      }
+      setCorsHeaders(res, originHeader);
+
+      const url = new URL(req.url || '/', `http://${hostHeader}`);
+      const pathname = url.pathname.replace(/\/+$/, '') || '/';
+
+      if (pathname === '/health' && req.method === 'GET') {
+        sendJson(res, 200, {
+          status: 'ok',
+          transport: 'streamable-http',
+          endpoint: mcpPath,
+          version: SERVER_VERSION,
+          api_base_url: API_BASE_URL,
+          active_sessions: sessions.size,
+        });
+        return;
+      }
+
+      if (pathname !== mcpPath) {
+        sendJson(res, 404, { error: { code: 'NOT_FOUND', message: `Use ${mcpPath} for MCP or /health for status.` } });
+        return;
+      }
+
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, {
+          'Access-Control-Allow-Methods': 'POST, DELETE, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version',
+          'Access-Control-Max-Age': '86400',
+        });
+        res.end();
+        return;
+      }
+
+      if (req.method === 'GET') {
+        res.writeHead(405, {
+          Allow: 'POST, DELETE, OPTIONS',
+          'Content-Type': 'application/json; charset=utf-8',
+        });
+        res.end(JSON.stringify({ error: { code: 'METHOD_NOT_ALLOWED', message: 'Use POST for MCP requests or DELETE to terminate a session.' } }));
+        return;
+      }
+
+      const rawSessionId = req.headers['mcp-session-id'];
+      const sessionId = typeof rawSessionId === 'string' ? rawSessionId.trim() : '';
+
+      if (req.method === 'DELETE') {
+        if (!sessionId) {
+          sendJson(res, 400, { error: { code: 'MISSING_SESSION_ID', message: 'Mcp-Session-Id header is required.' } });
+          return;
+        }
+        const existed = sessions.delete(sessionId);
+        if (!existed) {
+          sendJson(res, 404, { error: { code: 'SESSION_NOT_FOUND', message: 'Unknown or expired MCP session.' } });
+          return;
+        }
+        sendJson(res, 200, { terminated: true, session_id: sessionId });
+        return;
+      }
+
+      if (req.method !== 'POST') {
+        res.writeHead(405, { Allow: 'POST, DELETE, OPTIONS' });
+        res.end();
+        return;
+      }
+
+      let payload;
+      try {
+        payload = await readJsonBody(req);
+      } catch (err) {
+        if (err.status === 413) {
+          sendJson(res, 413, makeErrorResponse(null, -32600, err.message));
+          return;
+        }
+        sendJson(res, 400, makeErrorResponse(null, err.rpcCode ?? -32700, err.message));
+        return;
+      }
+
+      const isBatch = Array.isArray(payload);
+      const messages = isBatch ? payload : [payload];
+      if (isBatch && messages.length === 0) {
+        sendJson(res, 400, makeErrorResponse(null, -32600, 'Invalid Request: empty batch'));
+        return;
+      }
+
+      const hasInitialize = messages.some(
+        (m) => m && typeof m === 'object' && m.method === 'initialize',
+      );
+
+      let session;
+      if (hasInitialize) {
+        evictIdleSessions();
+        const newId = crypto.randomUUID();
+        session = createSession(newId);
+        sessions.set(newId, session);
+      } else {
+        if (!sessionId) {
+          sendJson(
+            res,
+            400,
+            makeErrorResponse(null, -32600, 'Missing Mcp-Session-Id header. Send initialize first.'),
+          );
+          return;
+        }
+        session = sessions.get(sessionId);
+        if (!session) {
+          sendJson(
+            res,
+            404,
+            makeErrorResponse(null, -32001, 'Session not found or expired. Re-initialize your MCP session.'),
+          );
+          return;
+        }
+        session.lastSeenAt = Date.now();
+      }
+
+      const replies = await new Promise((resolve) => {
+        session.queue = session.queue.then(async () => {
+          const out = [];
+          for (const msg of messages) {
+            const reply = await handleRequest(msg, session);
+            if (reply !== null) out.push(reply);
+          }
+          session.lastSeenAt = Date.now();
+          resolve(out);
+        });
+      });
+
+      if (replies.length === 0) {
+        res.writeHead(202, { 'Mcp-Session-Id': session.id });
+        res.end();
+        return;
+      }
+
+      sendJson(res, 200, isBatch ? replies : replies[0], { 'Mcp-Session-Id': session.id });
+    } catch (err) {
+      process.stderr.write(`[agent-board-mcp] HTTP error: ${err instanceof Error ? err.stack || err.message : String(err)}\n`);
+      if (!res.headersSent) {
+        sendJson(res, 500, makeErrorResponse(null, -32603, 'Internal server error'));
+      } else {
+        res.end();
+      }
+    }
+  });
+
+  // Keep long-poll tool calls (e.g. board_wait up to 30s) alive without premature timeouts.
+  server.requestTimeout = 0;
+  server.headersTimeout = 60_000;
+  server.keepAliveTimeout = 65_000;
+
+  server.listen(listenPort, listenHost, () => {
+    const addr = server.address();
+    const actualPort = typeof addr === 'object' && addr ? addr.port : listenPort;
+    const displayHost = listenHost === '0.0.0.0' || listenHost === '::' ? DEFAULT_HOST : listenHost;
+    process.stderr.write(
+      `[agent-board-mcp] Streamable HTTP listening on http://${displayHost}:${actualPort}${mcpPath} (api: ${API_BASE_URL})\n`,
+    );
+  });
+
+  const shutdown = (signal) => {
+    clearInterval(cleanupTimer);
+    process.stderr.write(`[agent-board-mcp] received ${signal}, shutting down...\n`);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  };
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+const useHttp =
+  process.argv.includes('--http') ||
+  (process.env.BOARD_MCP_TRANSPORT || '').trim().toLowerCase() === 'http';
+
+if (useHttp) {
+  startHttpServer();
+} else {
+  startStdioServer();
+}

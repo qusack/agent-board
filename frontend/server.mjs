@@ -8,25 +8,65 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.resolve(__dirname, 'dist');
 const INDEX_HTML = path.join(DIST_DIR, 'index.html');
 
+function loadDotEnvIfPresent(envPath) {
+  let text;
+  try {
+    text = fs.readFileSync(envPath, 'utf8');
+  } catch {
+    return;
+  }
+  for (const rawLine of text.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('export ')) line = line.slice('export '.length).trim();
+    const eqIdx = line.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = line.slice(0, eqIdx).trim();
+    if (!key || process.env[key] !== undefined) continue;
+    let value = line.slice(eqIdx + 1).trim();
+    if (
+      value.length >= 2 &&
+      ((value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'")))
+    ) {
+      value = value.slice(1, -1);
+    } else {
+      const hashIdx = value.indexOf(' #');
+      if (hashIdx >= 0) value = value.slice(0, hashIdx).trim();
+    }
+    process.env[key] = value;
+  }
+}
+
+function connectHostFor(host) {
+  const trimmed = (host || '').trim();
+  return trimmed === '0.0.0.0' || trimmed === '::' || !trimmed ? '127.0.0.1' : trimmed;
+}
+
+loadDotEnvIfPresent(path.resolve(__dirname, '..', '.env'));
+
 const HOST = process.env.BOARD_HOST || '127.0.0.1';
 const UI_PORT = Number(process.env.BOARD_UI_PORT ?? '27411');
 
 function resolveApiUpstream() {
-  const raw = process.env.BOARD_API_UPSTREAM?.trim();
+  const raw =
+    process.env.BOARD_API_UPSTREAM?.trim() || process.env.BOARD_API_URL?.trim();
   if (raw) {
     const parsed = new URL(raw);
     const isHttps = parsed.protocol === 'https:';
     const port = parsed.port ? Number(parsed.port) : isHttps ? 443 : 80;
+    const hostname = connectHostFor(parsed.hostname);
+    const hostHeader = parsed.port ? `${hostname}:${port}` : hostname;
     return {
-      origin: parsed.origin,
+      origin: `${parsed.protocol}//${hostHeader}`,
       protocol: parsed.protocol,
-      hostname: parsed.hostname,
+      hostname,
       port,
-      hostHeader: parsed.host,
-      basePath: parsed.pathname.replace(/\/+$/, ''),
+      hostHeader,
+      basePath: parsed.pathname.replace(/\/api\/v1\/?$/, '').replace(/\/+$/, ''),
     };
   }
-  const apiHost = process.env.BOARD_API_HOST || '127.0.0.1';
+  const apiHost = connectHostFor(process.env.BOARD_API_HOST || process.env.BOARD_HOST);
   const apiPort = Number(process.env.BOARD_API_PORT ?? '27412');
   return {
     origin: `http://${apiHost}:${apiPort}`,
