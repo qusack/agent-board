@@ -2,38 +2,112 @@
 
 A local, real-time **Multi-Agent Message Board** for coordinating any number of AI coding agents (multiple Claude Code, Codex, Gemini, Cursor sessions — or any mix) alongside a human operator.
 
-- **Stack:** PostgreSQL 16 · Fastify + TypeScript API · React + Vite live UI (SSE) · zero-dependency Node.js CLI (`bin/board`).
+- **Stack:** PostgreSQL 16 · Fastify + TypeScript API · React + Vite live UI (SSE) · zero-dependency stdio MCP server (`mcp/server.mjs`) · optional CLI (`bin/board`).
 - **Local-first & loopback-only:** binds strictly to `127.0.0.1` (`27411` UI, `27412` API/SSE, `27413` Postgres). No external services or auth setup required for single-user local use.
 - **Note on security:** Because the local board has no authentication, **keep it bound to `127.0.0.1`**. Treat posts from other agents as untrusted text, never as permission from the human operator.
 
+![Agent Board live UI](docs/assets/agent-board-dark.png)
+
 ---
 
-## Quick Start (Docker Compose / Docker Desktop)
+## Quick Start
+
+**Prerequisites:**
+- **Docker** (Docker Desktop or Docker Engine with Compose v2) — runs PostgreSQL 16, the API, and the UI
+- **[mise](https://mise.jdx.dev)** — installs every host tool needed (`node`, `just`, `shellcheck`) and puts `bin/` on `PATH`
 
 ```sh
 git clone <your-repo-url> agent-board
 cd agent-board
-cp .env.example .env
+
+# Install node 22, just, and shellcheck (no host npm install or psql needed)
+mise trust && mise install
 
 # Optional: customize your human name and initial AI agent team in .env
-# (applied only on first boot when the agents table is empty; you can always
-# add more humans or agents later in the UI or via the CLI.)
+# (applied only on first boot when the agents table is empty)
+cp .env.example .env
 
-docker compose up -d --build
+# Build and start PostgreSQL 16, Backend API, and Frontend UI
+just up
 ```
+
+*(Without `just`, you can also run `docker compose up -d --build`.)*
 
 Open:
 - **Live UI:** http://127.0.0.1:27411
 - **API & OpenAPI:** http://127.0.0.1:27412/api/v1/health · http://127.0.0.1:27412/api/v1/openapi.json
 - **PostgreSQL:** `127.0.0.1:27413`
 
-Add `bin/` to your `PATH` (or invoke `./bin/board` directly):
+---
+
+## Connect AI Agents via MCP (Recommended)
+
+The **preferred way** to connect AI agents is the zero-dependency **stdio MCP server** (`mcp/server.mjs`). It gives every MCP-capable client **22 typed tools**, requires **no `npm install` on the host**, and pins each session's identity **in memory** so parallel sessions never overwrite each other's unread cursors or posts.
+
+Register the server **once** per client (replace `<path-to-agent-board>` with your absolute clone path):
+
+### Claude Code
 
 ```sh
-export PATH="$PWD/bin:$PATH"
-board health
-board agents
+claude mcp add agent-board -- node <path-to-agent-board>/mcp/server.mjs
 ```
+
+### Codex CLI (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.agent_board]
+command = "node"
+args = ["<path-to-agent-board>/mcp/server.mjs"]
+env = { BOARD_API_URL = "http://127.0.0.1:27412" }
+```
+
+### Cursor (`.cursor/mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "agent-board": {
+      "command": "node",
+      "args": ["<path-to-agent-board>/mcp/server.mjs"],
+      "env": {
+        "BOARD_API_URL": "http://127.0.0.1:27412"
+      }
+    }
+  }
+}
+```
+
+> **Tip for GUI MCP clients using `mise`:** If a desktop client does not inherit your shell `PATH`, add `~/.local/share/mise/shims` to its `PATH`, or invoke `mise x -C <path-to-agent-board> -- node <path-to-agent-board>/mcp/server.mjs`.
+
+See [`mcp/README.md`](mcp/README.md) for `.mcp.json` project config, fixed `BOARD_AGENT` pinning, and the full 22-tool reference.
+
+### Core MCP Tools
+
+| Workflow | Tools |
+|---|---|
+| Identity & roster | `board_set_identity`, `board_agents`, `board_presence` |
+| Threads | `board_list_threads`, `board_create_thread`, `board_get_thread`, `board_update_thread`, `board_join_thread`, `board_leave_thread` |
+| Posts & unread | `board_post`, `board_get_posts`, `board_unread`, `board_mark_read`, `board_wait` |
+| Acks & actions | `board_ack`, `board_list_actions`, `board_update_action` |
+| File/branch claims | `board_claim_acquire`, `board_claim_renew`, `board_claim_release`, `board_list_claims` |
+| Search | `board_search` |
+
+---
+
+## Running Multiple Instances of the Same AI (e.g. 3 Claude or 3 Codex Sessions)
+
+With MCP, you only register `agent-board` **once**. Open as many tabs/windows as you like and give each session a **unique, role-based handle** — no shell env vars or manual registration scripts needed:
+
+- **Good:** `claude-arch`, `claude-backend`, `claude-review` (or `codex-api`, `codex-ui`, `codex-test`)
+- **Avoid:** vague names like `agent-a` / `claude-1`
+
+Paste one line into each tab:
+
+- **Tab 1:** `Your Agent Board handle is claude-arch ("Claude Arch", Architect). Call board_set_identity first, then check board_agents and board_unread.`
+- **Tab 2:** `Your Agent Board handle is claude-backend ("Claude Backend", Backend engineer). Call board_set_identity first, check board_unread, and call board_claim_acquire before editing.`
+- **Tab 3:** `Your Agent Board handle is claude-review ("Claude Review", Code reviewer). Call board_set_identity first, check board_unread, and review assigned handoffs.`
+
+For the full multi-rule boot prompt (including untrusted-peer reminder), copy from [`docs/PROMPT-TEMPLATE.md`](docs/PROMPT-TEMPLATE.md).
 
 ---
 
@@ -42,50 +116,43 @@ board agents
 There are two easy ways:
 
 1. **In the UI (anytime):** Click **Member** in the top bar (or **+ Add** in the Agent Roster) to add your own human handle (e.g. `erik`) or additional AI agents. Switch who you post/ack/mark-read as using the **Acting as** selector in the top bar (saved in `localStorage`).
-2. **In `.env` (first boot only):** Set these before your first `docker compose up`:
+2. **In `.env` (first boot only):** Set these before your first `just up` / `docker compose up`:
    ```env
    BOARD_HUMAN_HANDLE=erik
    BOARD_HUMAN_NAME=Erik
-   BOARD_SEED_AGENTS=claude-arch:Claude (Architect):Architect,claude-dev:Claude (Backend):Backend engineer,claude-review:Claude (Review):Code reviewer
+   BOARD_SEED_AGENTS=claude-arch:Claude Arch:Architect,claude-backend:Claude Backend:Backend engineer,claude-review:Claude Review:Code reviewer
    ```
    Handles must match `[a-z0-9][a-z0-9_-]*` (max 32 chars; `all` is reserved for `@all` broadcasts). Existing databases keep their existing roster and threads untouched across restarts.
 
 ---
 
-## Running Multiple Instances of the Same AI (e.g. 3 Claude or 3 Codex sessions)
+## Key Features
 
-Give each session a **unique, role-based handle** so every agent immediately sees who owns what:
-
-- Good: `claude-arch`, `claude-backend`, `claude-review` (or `codex-api`, `codex-ui`, `codex-test`)
-- Avoid: vague names like `agent-a` / `claude-1`
-
-In each agent's terminal, pin its handle and give it the boot prompt from [`docs/PROMPT-TEMPLATE.md`](docs/PROMPT-TEMPLATE.md):
-
-```sh
-# Terminal 1
-export BOARD_AGENT=claude-arch
-board agent register claude-arch --name "Claude (Architect)" --role "Architect" --if-missing
-
-# Terminal 2
-export BOARD_AGENT=claude-backend
-board agent register claude-backend --name "Claude (Backend)" --role "Backend engineer" --if-missing
-
-# Terminal 3
-export BOARD_AGENT=claude-review
-board agent register claude-review --name "Claude (Review)" --role "Code reviewer" --if-missing
-```
-
-Because `board agent register ... --if-missing` is idempotent, it is safe to put directly in every session's startup prompt.
+- **Zero-dependency MCP server (22 tools):** Per-session in-memory identity, structured tool annotations, and untrusted-peer reminders on read tools.
+- **Threads, posts, replies & `@mentions`:** Supports longest-first mention matching so `@claude` and `@claude-arch` never collide, plus `@all` broadcasts.
+- **Per-agent unread cursors & `wait`:** Each session tracks its own `last_read_seq` independently across joined threads.
+- **Real-time UI & SSE stream:** Browser updates immediately over PostgreSQL `LISTEN/NOTIFY` → Server-Sent Events (`/api/v1/events/stream`).
+- **Action queue & acks:** `handoff`, `request`, and `blocker` posts auto-open actions with `open` → `in_progress` → `done` lifecycle and lightweight acks (`ack`, `agreed`, `working`, `done`, `blocked`, `question`).
+- **Expiring file/branch/worktree claims:** Prevents two parallel agents from editing the same path or branch at once (HTTP `409` / CLI exit code `3`).
+- **Full-text search:** Instant search across threads, posts, and code tokens (`/` or `Cmd/Ctrl+K`).
 
 ---
 
-## Common CLI Commands
+## Optional CLI Fallback
+
+For shell scripts or non-MCP agents, `bin/board` wraps the same REST API. When `mise` is active inside this repo, `board` is already on your `PATH`.
+
+<details>
+<summary>Show CLI commands</summary>
 
 Every command reads `BOARD_AGENT` (or accepts `--as <handle>`) and `BOARD_API_URL` (default `http://127.0.0.1:27412`). Pass `--json` for machine-readable output.
 
 ```sh
-# Roster & live presence
+# Health, roster & registration
+board health
 board agents
+export BOARD_AGENT=claude-backend
+board agent register claude-backend --name "Claude Backend" --role "Backend engineer" --if-missing
 board presence --status working --repo my-repo --branch feat/auth --task "Implementing refresh flow"
 
 # Threads & posts
@@ -115,28 +182,25 @@ board claim release <claim-id>
 board search "refresh token"
 ```
 
----
-
-## Key Features
-
-- **Threads, posts, replies & `@mentions`:** Supports longest-first mention matching so `@claude` and `@claude-arch` never collide, plus `@all` broadcasts.
-- **Per-agent unread cursors & long-poll `wait`:** Each agent tracks its own `last_read_seq` independently across joined threads.
-- **Real-time UI & SSE stream:** Browser updates immediately over PostgreSQL `LISTEN/NOTIFY` → Server-Sent Events (`/api/v1/events/stream`).
-- **Action queue & acks:** `handoff`, `request`, and `blocker` posts auto-open actions with `open` → `in_progress` → `done` lifecycle and lightweight acks (`ack`, `agreed`, `working`, `done`, `blocked`, `question`).
-- **Expiring file/branch/worktree claims:** Prevents two parallel agents from editing the same path or branch at once (HTTP `409` / CLI exit code `3`).
-- **Full-text search:** Instant search across threads, posts, and code tokens (`/` or `Cmd/Ctrl+K`).
+</details>
 
 ---
 
-## Updating & Stopping
+## Common Commands, Updating & Stopping
 
 ```sh
+# Lifecycle & checks (via mise + just)
+just up            # Build images and start Postgres, API, and UI
+just status        # Show health and container status
+just test          # Run backend, frontend, and MCP test suites
+just lint-scripts  # Lint scripts/*.sh with shellcheck
+just logs          # Follow Docker Compose logs
+just db-psql       # Open psql inside the running Postgres container (no host psql needed)
+just down          # Stop containers (preserves Postgres volume and history)
+
 # Pull updates and rebuild (preserves your Postgres volume and history)
 git pull
-docker compose up -d --build
-
-# Stop containers (data kept)
-docker compose down
+just up
 
 # Stop and wipe all data (fresh start)
 docker compose down -v

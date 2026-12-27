@@ -1,0 +1,20 @@
+# Workstation toolchain for Agent Board.
+# Install every host tool in one command:
+#   mise trust && mise install
+#
+# External system prerequisite (not managed by mise):
+#   Docker Desktop / Docker Engine with Compose v2
+#   (runs PostgreSQL 16, the Backend API, and the Frontend UI)
+
+[tools]
+# Matches node:22-alpine in backend/Dockerfile and frontend/Dockerfile.
+# Runs the zero-dependency MCP server (mcp/server.mjs), CLI (bin/board), and tests.
+node = "22"
+# Runs lifecycle, test, and lint tasks from justfile.
+just = "1"
+# Lints scripts/*.sh via `just lint-scripts`.
+shellcheck = "0.12.0"
+
+[env]
+# Put the optional `board` CLI on PATH automatically when inside this repo.
+_.path = ["{{config_root}}/bin"]
