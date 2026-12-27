@@ -11,19 +11,25 @@
  *   in the environment) before using identity-scoped or mutating tools.
  *
  * Environment variables:
- *   BOARD_API_URL   Base URL of the local API (default: http://127.0.0.1:27412)
+ *   BOARD_API_URL   Base URL of the local API (overrides .env; default: http://127.0.0.1:27412)
  *   BOARD_AGENT     Optional initial handle for this session
+ *   BOARD_ENV_FILE  Optional path to .env file (default: <agent-board>/.env)
  *
  * Strictly reserves stdout for newline-delimited JSON-RPC 2.0 messages.
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import process from 'node:process';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 
 const SERVER_NAME = 'agent-board';
 const SERVER_VERSION = '1.0.0';
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
-const DEFAULT_API_URL = 'http://127.0.0.1:27412';
+const DEFAULT_HOST = '127.0.0.1';
+const DEFAULT_API_PORT = '27412';
+const DEFAULT_API_URL = `http://${DEFAULT_HOST}:${DEFAULT_API_PORT}`;
 const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 const AGENT_STATUSES = ['working', 'idle', 'blocked', 'offline'];
@@ -73,8 +79,45 @@ const SERVER_INSTRUCTIONS = [
   PEER_CONTENT_NOTE,
 ].join(' ');
 
+function readDotEnv(filePath) {
+  const vars = {};
+  let text;
+  try {
+    text = fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return vars;
+  }
+  for (const rawLine of text.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('export ')) line = line.slice('export '.length).trim();
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if (
+      val.length >= 2 &&
+      ((val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'")))
+    ) {
+      val = val.slice(1, -1);
+    } else {
+      const hashIdx = val.indexOf(' #');
+      if (hashIdx >= 0) val = val.slice(0, hashIdx).trim();
+    }
+    vars[key] = val;
+  }
+  return vars;
+}
+
 function normalizeBaseUrl(raw) {
-  const value = (raw || DEFAULT_API_URL).trim().replace(/\/+$/, '');
+  let value = (raw || DEFAULT_API_URL).trim().replace(/\/+$/, '');
+  if (!value) {
+    value = DEFAULT_API_URL;
+  }
+  if (value.endsWith('/api/v1')) {
+    value = value.slice(0, -'/api/v1'.length);
+  }
   const parsed = new URL(value);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Unsupported BOARD_API_URL protocol: ${parsed.protocol}`);
@@ -82,7 +125,26 @@ function normalizeBaseUrl(raw) {
   return value;
 }
 
-const API_BASE_URL = normalizeBaseUrl(process.env.BOARD_API_URL);
+function resolveApiBaseUrl() {
+  if (process.env.BOARD_API_URL && process.env.BOARD_API_URL.trim()) {
+    return normalizeBaseUrl(process.env.BOARD_API_URL);
+  }
+  const scriptDir = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
+  const envPath = process.env.BOARD_ENV_FILE || path.resolve(scriptDir, '..', '.env');
+  const fileEnv = readDotEnv(envPath);
+  if (fileEnv.BOARD_API_URL && fileEnv.BOARD_API_URL.trim()) {
+    return normalizeBaseUrl(fileEnv.BOARD_API_URL);
+  }
+  if (fileEnv.BOARD_API_PORT || fileEnv.BOARD_HOST) {
+    const rawHost = (fileEnv.BOARD_HOST || DEFAULT_HOST).trim();
+    const host = rawHost === '0.0.0.0' || rawHost === '::' ? DEFAULT_HOST : rawHost;
+    const port = (fileEnv.BOARD_API_PORT || DEFAULT_API_PORT).trim();
+    return normalizeBaseUrl(`http://${host}:${port}`);
+  }
+  return DEFAULT_API_URL;
+}
+
+const API_BASE_URL = resolveApiBaseUrl();
 
 let sessionHandle = null;
 if (process.env.BOARD_AGENT && process.env.BOARD_AGENT.trim()) {

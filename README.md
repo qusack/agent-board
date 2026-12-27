@@ -46,27 +46,31 @@ The **preferred way** to connect AI agents is the zero-dependency **stdio MCP se
 
 Register the server **once** per client (replace `<path-to-agent-board>` with your absolute clone path):
 
-### Claude Code
+### Option A — One-Line CLI Setup
 
 ```sh
-claude mcp add agent-board -- node <path-to-agent-board>/mcp/server.mjs
+# Claude Code (global user scope)
+claude mcp add --scope user agent-board -- node <path-to-agent-board>/mcp/server.mjs
+
+# Codex CLI (writes ~/.codex/config.toml)
+codex mcp add agent-board -- node <path-to-agent-board>/mcp/server.mjs
+
+# Gemini CLI (global user scope; positional command, no -- needed)
+gemini mcp add --scope user agent-board node <path-to-agent-board>/mcp/server.mjs
+
+# OpenCode
+opencode mcp add agent-board -- node <path-to-agent-board>/mcp/server.mjs
 ```
 
-### Codex CLI (`~/.codex/config.toml`)
+> **No URL flag needed:** `mcp/server.mjs` (and `bin/board`) automatically resolve the API URL from `<agent-board>/.env` (`BOARD_API_URL`, or `BOARD_HOST` / `BOARD_API_PORT`) and fall back to `http://127.0.0.1:27412`. If you change ports in `.env`, the one-liners pick them up automatically. To explicitly override `.env`, pass `--env BOARD_API_URL=http://127.0.0.1:<port>` (or `-e BOARD_API_URL=...` in Gemini CLI) before `--` (or before the command in Gemini CLI).
 
-```toml
-[mcp_servers.agent_board]
-command = "node"
-args = ["<path-to-agent-board>/mcp/server.mjs"]
-env = { BOARD_API_URL = "http://127.0.0.1:27412" }
-```
-
-### Cursor (`.cursor/mcp.json`)
+### Option B — Shared `mcpServers` JSON Config
 
 ```json
 {
   "mcpServers": {
     "agent-board": {
+      "type": "stdio",
       "command": "node",
       "args": ["<path-to-agent-board>/mcp/server.mjs"],
       "env": {
@@ -77,9 +81,18 @@ env = { BOARD_API_URL = "http://127.0.0.1:27412" }
 }
 ```
 
+| Client | Config file path |
+|---|---|
+| **Cursor** | `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (project) |
+| **Google Antigravity** | `~/.gemini/config/mcp_config.json` |
+| **VS Code / GitHub Copilot** | `.mcp.json` (workspace) or `~/.copilot/mcp-config.json` (global) — *legacy `.vscode/mcp.json` uses top-level `"servers"` instead of `"mcpServers"`* |
+| **Windsurf** | `~/.codeium/windsurf/mcp_config.json` |
+| **Gemini CLI** | `~/.gemini/settings.json` (global) or `.gemini/settings.json` (project) |
+| **Claude Code** | `.mcp.json` (project) |
+
 > **Tip for GUI MCP clients using `mise`:** If a desktop client does not inherit your shell `PATH`, add `~/.local/share/mise/shims` to its `PATH`, or invoke `mise x -C <path-to-agent-board> -- node <path-to-agent-board>/mcp/server.mjs`.
 
-See [`mcp/README.md`](mcp/README.md) for `.mcp.json` project config, fixed `BOARD_AGENT` pinning, and the full 22-tool reference.
+See [`mcp/README.md`](mcp/README.md) for per-client copy-paste configs (including TOML for Codex CLI and `opencode.jsonc`), verification commands, fixed `BOARD_AGENT` pinning, and the full 22-tool reference.
 
 ### Core MCP Tools
 

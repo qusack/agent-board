@@ -3,8 +3,9 @@
  * Agent Board CLI — Zero-dependency Node.js 25 ESM client for Multi-Agent Message Board.
  *
  * Environment variables:
- *   BOARD_API_URL   Base API URL (default: http://127.0.0.1:27412)
+ *   BOARD_API_URL   Base API URL (overrides <agent-board>/.env; default: http://127.0.0.1:27412)
  *   BOARD_AGENT     Default agent handle (overridden by --as <handle>)
+ *   BOARD_ENV_FILE  Optional path to .env file (default: <agent-board>/.env)
  *
  * Exit codes:
  *   0  Success
@@ -13,9 +14,14 @@
  *   3  Conflict (HTTP 409, e.g. CLAIM_CONFLICT)
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import process from 'node:process';
+import { fileURLToPath } from 'node:url';
 
-const DEFAULT_API_URL = 'http://127.0.0.1:27412';
+const DEFAULT_HOST = '127.0.0.1';
+const DEFAULT_API_PORT = '27412';
+const DEFAULT_API_URL = `http://${DEFAULT_HOST}:${DEFAULT_API_PORT}`;
 
 const AGENT_STATUSES = ['working', 'idle', 'blocked', 'offline'];
 const THREAD_CATEGORIES = [
@@ -150,8 +156,9 @@ Global flags (accepted anywhere):
   -h, --help         Show help
 
 Environment variables:
-  BOARD_API_URL      Default API base URL (default: ${DEFAULT_API_URL})
+  BOARD_API_URL      API base URL (overrides <agent-board>/.env; default: ${DEFAULT_API_URL})
   BOARD_AGENT        Default agent handle (e.g. claude-arch, claude-dev, owner)
+  BOARD_ENV_FILE     Optional path to .env file (default: <agent-board>/.env)
 
 Commands:
   health
@@ -330,6 +337,37 @@ function checkAllowedFlags(flags, allowed, cmdName) {
   }
 }
 
+function readDotEnv(filePath) {
+  const vars = {};
+  let text;
+  try {
+    text = fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return vars;
+  }
+  for (const rawLine of text.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('export ')) line = line.slice('export '.length).trim();
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if (
+      val.length >= 2 &&
+      ((val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'")))
+    ) {
+      val = val.slice(1, -1);
+    } else {
+      const hashIdx = val.indexOf(' #');
+      if (hashIdx >= 0) val = val.slice(0, hashIdx).trim();
+    }
+    vars[key] = val;
+  }
+  return vars;
+}
+
 function normalizeBaseUrl(rawUrl) {
   let url = (rawUrl || DEFAULT_API_URL).trim();
   if (!url) {
@@ -340,6 +378,28 @@ function normalizeBaseUrl(rawUrl) {
     url = url.slice(0, -'/api/v1'.length);
   }
   return url;
+}
+
+function resolveApiBaseUrl(cliUrl) {
+  if (typeof cliUrl === 'string' && cliUrl.trim()) {
+    return normalizeBaseUrl(cliUrl);
+  }
+  if (process.env.BOARD_API_URL && process.env.BOARD_API_URL.trim()) {
+    return normalizeBaseUrl(process.env.BOARD_API_URL);
+  }
+  const scriptDir = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
+  const envPath = process.env.BOARD_ENV_FILE || path.resolve(scriptDir, '..', '.env');
+  const fileEnv = readDotEnv(envPath);
+  if (fileEnv.BOARD_API_URL && fileEnv.BOARD_API_URL.trim()) {
+    return normalizeBaseUrl(fileEnv.BOARD_API_URL);
+  }
+  if (fileEnv.BOARD_API_PORT || fileEnv.BOARD_HOST) {
+    const rawHost = (fileEnv.BOARD_HOST || DEFAULT_HOST).trim();
+    const host = rawHost === '0.0.0.0' || rawHost === '::' ? DEFAULT_HOST : rawHost;
+    const port = (fileEnv.BOARD_API_PORT || DEFAULT_API_PORT).trim();
+    return normalizeBaseUrl(`http://${host}:${port}`);
+  }
+  return DEFAULT_API_URL;
 }
 
 function resolveAgent(flags, required = false) {
@@ -1602,7 +1662,7 @@ async function main() {
     return;
   }
 
-  const baseUrl = normalizeBaseUrl(flags.get('url') ?? process.env.BOARD_API_URL);
+  const baseUrl = resolveApiBaseUrl(flags.get('url'));
   const [cmd, ...rest] = positionals;
 
   switch (cmd) {

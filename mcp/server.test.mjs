@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { after, before, describe, it } from 'node:test';
@@ -10,8 +12,12 @@ const SERVER_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 
 class McpTestClient {
   constructor(env = {}) {
+    const childEnv = { ...process.env, ...env };
+    for (const [k, v] of Object.entries(childEnv)) {
+      if (v === undefined) delete childEnv[k];
+    }
     this.proc = spawn(process.execPath, [SERVER_PATH], {
-      env: { ...process.env, ...env },
+      env: childEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.nextId = 1;
@@ -275,6 +281,56 @@ describe('agent-board stdio MCP server', () => {
       assert.equal(agentsRes.json.active_handle, 'codex-reviewer');
     } finally {
       await client.close();
+    }
+  });
+
+  it('resolves API URL from .env fallback with expected precedence', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-env-'));
+    const port = new URL(baseUrl).port;
+    const envPortFile = path.join(tmpDir, 'port.env');
+    const envUrlFile = path.join(tmpDir, 'url.env');
+    const envBogusFile = path.join(tmpDir, 'bogus.env');
+
+    fs.writeFileSync(
+      envPortFile,
+      `# Custom port in .env\nBOARD_HOST=0.0.0.0\nBOARD_API_PORT=${port} # mock server\n`,
+    );
+    fs.writeFileSync(
+      envUrlFile,
+      `BOARD_API_PORT=1\nBOARD_API_URL="${baseUrl}/api/v1"\n`,
+    );
+    fs.writeFileSync(
+      envBogusFile,
+      'BOARD_API_URL=http://127.0.0.1:1\n',
+    );
+
+    const fromPort = new McpTestClient({
+      BOARD_API_URL: undefined,
+      BOARD_ENV_FILE: envPortFile,
+    });
+    const fromUrl = new McpTestClient({
+      BOARD_API_URL: undefined,
+      BOARD_ENV_FILE: envUrlFile,
+    });
+    const fromProcessEnv = new McpTestClient({
+      BOARD_API_URL: baseUrl,
+      BOARD_ENV_FILE: envBogusFile,
+    });
+
+    try {
+      const r1 = await fromPort.callTool('board_agents');
+      assert.equal(r1.isError, false);
+
+      const r2 = await fromUrl.callTool('board_agents');
+      assert.equal(r2.isError, false);
+
+      const r3 = await fromProcessEnv.callTool('board_agents');
+      assert.equal(r3.isError, false);
+    } finally {
+      await fromPort.close();
+      await fromUrl.close();
+      await fromProcessEnv.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });
